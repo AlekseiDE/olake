@@ -373,8 +373,7 @@ jobs:
   performance-tests:
     name: Performance Test
     needs: approve
-    # TEMP (revert before merge): run on this test branch too.
-    if: (github.head_ref == 'staging' && github.base_ref == 'master') || github.head_ref == 'feat/flatten-on-push-all'
+    if: github.head_ref == 'staging' && github.base_ref == 'master'
     environment: Performance Testing
     permissions:
       actions: read
