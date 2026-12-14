@@ -5,15 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/datazip-inc/olake/constants"
 	"github.com/datazip-inc/olake/types"
-	"github.com/datazip-inc/olake/utils"
-	"github.com/datazip-inc/olake/utils/typeutils"
 )
 
 // prefixWriter writes what it is given and logs each call flush makes, with the ids it was given.
@@ -41,15 +37,6 @@ func (w *prefixWriter) Write(_ context.Context, records []types.RawRecord) error
 	return w.writeErr
 }
 
-// FlattenOnPush returns nil: the thread flattens at flush.
-func (w *prefixWriter) FlattenOnPush() typeutils.Flattener { return nil }
-
-// Close logs the close, so a test can check that no flush runs after it.
-func (w *prefixWriter) Close(context.Context, any) error {
-	w.calls = append(w.calls, "close")
-	return nil
-}
-
 // recoveringWriter hands the batch over prefix records at a time, as a writer that recovers
 // values does.
 type recoveringWriter struct {
@@ -69,39 +56,6 @@ func ids(records []types.RawRecord) []int {
 		list = append(list, record.Data["id"].(int))
 	}
 	return list
-}
-
-// flatteningWriter flattens on push by multiplying each record's id by 10, and fails on the record
-// whose id is failID with err.
-type flatteningWriter struct {
-	*prefixWriter
-	failID     int
-	err        error
-	panics     bool          // the flatten of the record whose id is failID panics
-	writeDelay time.Duration // holds each write back, so a close that does not wait for its flushes runs first
-}
-
-func (w *flatteningWriter) Write(ctx context.Context, records []types.RawRecord) error {
-	time.Sleep(w.writeDelay)
-	return w.prefixWriter.Write(ctx, records)
-}
-
-func (w *flatteningWriter) FlattenOnPush() typeutils.Flattener { return w }
-
-func (w *flatteningWriter) Flatten(data types.Record) (types.Record, error) {
-	if w.panics && data["id"] == w.failID {
-		panic("bad value")
-	}
-	if w.err != nil && data["id"] == w.failID {
-		return nil, w.err
-	}
-	return map[string]any{"id": data["id"].(int) * 10}, nil
-}
-
-func newTestThread(ctx context.Context, writer Writer, batchSize int64) *WriterThread {
-	thread := &WriterThread{writer: writer, stats: &Stats{}, threadID: "test-thread", batchSize: batchSize, streamArtifact: &writerSchema{}, group: utils.NewCGroupWithLimit(ctx, 1)}
-	thread.startFlattening(ctx)
-	return thread
 }
 
 func TestFlushWritesRecoveredPrefixesInOrder(t *testing.T) {
@@ -186,121 +140,4 @@ func TestFlushWritesRecoveredPrefixesInOrder(t *testing.T) {
 			assert.Equal(t, tc.expectedFiltered, thread.stats.RecordsFiltered.Load())
 		})
 	}
-}
-
-func TestWriterThreadPush(t *testing.T) {
-	testCases := []struct {
-		name          string
-		flattens      bool  // the writer flattens on push
-		sourceBytes   int64 // each record's source size
-		expectedCalls []string
-	}{
-		{
-			name:          "writes records unchanged when the writer flattens at flush",
-			expectedCalls: []string{"write [0 1]", "write [2 3]", "write [4]", "close"},
-		},
-		{
-			name:          "flushes each flattened record that fills the batch bytes on its own",
-			flattens:      true,
-			sourceBytes:   constants.MaxDestinationBatchBytes,
-			expectedCalls: []string{"write [0]", "write [10]", "write [20]", "write [30]", "write [40]", "close"},
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			base := &prefixWriter{}
-			var writer Writer = base
-			if tc.flattens {
-				writer = &flatteningWriter{prefixWriter: base}
-			}
-			thread := newTestThread(t.Context(), writer, 2)
-
-			for id := range 5 {
-				require.NoError(t, thread.Push(t.Context(), types.RawRecord{Data: map[string]any{"id": id}}, tc.sourceBytes))
-			}
-			require.NoError(t, thread.Close(t.Context(), nil))
-
-			assert.Equal(t, tc.expectedCalls, base.calls)
-			assert.Equal(t, int64(5), thread.stats.ReadCount.Load())
-			assert.Equal(t, 5*tc.sourceBytes, thread.stats.BytesRead.Load())
-		})
-	}
-}
-
-func TestWriterThreadPushErrors(t *testing.T) {
-	testCases := []struct {
-		name             string
-		flattenErr       error // the flatten of record 2 fails with it
-		flattenPanics    bool  // the flatten of record 2 panics
-		writeErr         error
-		expectedErr      string // returned by the push that fails, and wrapped by Close
-		expectedCloseErr string
-	}{
-		{
-			name:             "a failed flatten fails a later push and the close",
-			flattenErr:       errors.New("bad value"),
-			expectedErr:      "failed to flatten record: bad value",
-			expectedCloseErr: "failed to finish pushed records while closing: failed to flatten record: bad value",
-		},
-		{
-			name:             "a panicking flatten fails a later push and the close",
-			flattenPanics:    true,
-			expectedErr:      "panic recovered in flattenPushed: bad value",
-			expectedCloseErr: "failed to finish pushed records while closing: panic recovered in flattenPushed: bad value",
-		},
-		{
-			name:             "a failed flush fails a later push and the close",
-			writeErr:         errors.New("upload failed"),
-			expectedErr:      "failed to write records: upload failed",
-			expectedCloseErr: "failed to flush data while closing: failed to write records: upload failed",
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			base := &prefixWriter{writeErr: tc.writeErr}
-			thread := newTestThread(t.Context(), &flatteningWriter{prefixWriter: base, failID: 2, err: tc.flattenErr, panics: tc.flattenPanics, writeDelay: 10 * time.Millisecond}, 1)
-
-			var err error
-			for id := 0; err == nil && id < 1000; id++ {
-				err = thread.Push(t.Context(), types.RawRecord{Data: map[string]any{"id": id}}, 0)
-			}
-			require.EqualError(t, err, tc.expectedErr)
-			require.EqualError(t, thread.Close(t.Context(), nil), tc.expectedCloseErr)
-			_ = thread.group.Block() // lets a flush Close left running finish, to be caught below
-
-			assert.Equal(t, "close", base.calls[len(base.calls)-1], "no flush runs after the writer is closed")
-			assert.Zero(t, thread.stats.ReadCount.Load(), "a failed thread's stats are rolled back")
-		})
-	}
-}
-
-// TestWriterThreadCloseOnAbort checks that a Close whose context is canceled waits for the flatten goroutine,
-// runs no flush after closing the writer, and rolls back the thread's stats.
-func TestWriterThreadCloseOnAbort(t *testing.T) {
-	base := &prefixWriter{}
-	thread := newTestThread(t.Context(), &flatteningWriter{prefixWriter: base, writeDelay: time.Millisecond}, 1)
-	for id := range 50 {
-		require.NoError(t, thread.Push(t.Context(), types.RawRecord{Data: map[string]any{"id": id}}, 0))
-	}
-
-	closeCtx, cancelClose := context.WithCancel(t.Context())
-	cancelClose()
-	require.NoError(t, thread.Close(closeCtx, nil))
-	assert.Error(t, thread.flattenGroup.Ctx().Err(), "Close waits for the flatten goroutine")
-	_ = thread.group.Block() // lets a flush Close left running finish, to be caught below
-
-	assert.Equal(t, "close", base.calls[len(base.calls)-1], "no flush runs after the writer is closed")
-	assert.Zero(t, thread.stats.ReadCount.Load(), "an aborted thread's stats are rolled back")
-}
-
-// TestFlattenPushedFailsWhenFlushesStop checks that the flatten goroutine does not return nil when the
-// thread's flushes stop without an error (an abort), or Close would commit records it never buffered.
-func TestFlattenPushedFailsWhenFlushesStop(t *testing.T) {
-	groupCtx, cancel := context.WithCancel(t.Context())
-	cancel()
-	thread := &WriterThread{group: utils.NewCGroupWithLimit(groupCtx, 1), flattenQueue: make(chan pushedRecord)}
-
-	require.ErrorIs(t, thread.flattenPushed(nil), context.Canceled)
 }

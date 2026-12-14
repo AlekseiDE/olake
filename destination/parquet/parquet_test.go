@@ -7,7 +7,6 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -557,65 +556,6 @@ func TestFlattenAndCleanData(t *testing.T) {
 				t.Fatalf("evolution=%v type=%s, want evolution=%v type=%s", evolution, p.schema["price"].Type(), tc.evolution, tc.want)
 			}
 		})
-	}
-}
-
-// TestParquetFlattenOnPush checks that a backfill thread flattens records as they are pushed, that
-// FlattenAndCleanData then returns the same records and schema as flattening them at flush, and that a stream
-// without normalization does not flatten on push.
-func TestParquetFlattenOnPush(t *testing.T) {
-	// "Joined At" is a column the table does not have yet, under a name the flattener resolves
-	extra := map[string]any{"Joined At": time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)}
-
-	flatten := func(backfill bool) (bool, []types.RawRecord, any, types.Record) {
-		p := &Parquet{}
-		p.GetConfigRef()
-		p.config.Path = t.TempDir()
-		stream := newStream(true, "", map[string]types.DataType{"id": types.Int64, "name": types.String})
-		if _, _, err := p.Setup(context.Background(), stream, nil, &destination.Options{ThreadID: "test", Backfill: backfill}); err != nil {
-			t.Fatalf("Setup: %v", err)
-		}
-		flattener := p.FlattenOnPush()
-		if onPush := flattener != nil; onPush != backfill {
-			t.Fatalf("flattens on push = %v, want %v", onPush, backfill)
-		}
-		record := rec(1, maps.Clone(extra))
-		if flattener != nil {
-			// as the writer thread does on push
-			data, err := flattener.Flatten(record.Data)
-			if err != nil {
-				t.Fatalf("Flatten: %v", err)
-			}
-			record.Data = data
-		}
-		changed, records, schema, err := p.FlattenAndCleanData(context.Background(), []types.RawRecord{record})
-		if err != nil {
-			t.Fatalf("FlattenAndCleanData: %v", err)
-		}
-		return changed, records, schema, record.Data
-	}
-
-	wantChanged, wantRecords, wantSchema, _ := flatten(false)
-	changed, records, schema, pushed := flatten(true)
-	if changed != wantChanged || !reflect.DeepEqual(records, wantRecords) || !reflect.DeepEqual(schema, wantSchema) {
-		t.Fatalf("flatten on push = (%v, %v, %v), want (%v, %v, %v)", changed, records, schema, wantChanged, wantRecords, wantSchema)
-	}
-	if len(records) != 1 || reflect.ValueOf(pushed).UnsafePointer() != reflect.ValueOf(records[0].Data).UnsafePointer() {
-		t.Fatalf("the flush keeps the row flattened on push")
-	}
-	if records[0].Data[constants.OlakeID] != "oid-1" {
-		t.Fatalf("the row carries its olake columns, got %v", records[0].Data)
-	}
-
-	// a stream without normalization keeps each record in one data column: its backfill threads flatten nothing on push
-	p := &Parquet{}
-	p.GetConfigRef()
-	p.config.Path = t.TempDir()
-	if _, _, err := p.Setup(context.Background(), newStream(false, "", nil), nil, &destination.Options{ThreadID: "test", Backfill: true}); err != nil {
-		t.Fatalf("Setup: %v", err)
-	}
-	if p.FlattenOnPush() != nil {
-		t.Fatalf("a stream without normalization flattens on push")
 	}
 }
 

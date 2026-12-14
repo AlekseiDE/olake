@@ -55,9 +55,6 @@ type Parquet struct {
 
 	maxFileBytes         int64 // roll a partition into a new file once its on-disk size reaches this
 	checkIntervalForRoll int   // number of []RawRecord written between on-disk size checks within a batch
-
-	// pushFlattener is set on threads that flatten on push; its key cache lasts the thread.
-	pushFlattener typeutils.Flattener
 }
 
 // GetConfigRef returns the config reference for the parquet writer.
@@ -189,11 +186,6 @@ func (p *Parquet) Setup(ctx context.Context, stream types.StreamInterface, schem
 
 	if !p.stream.NormalizationEnabled() {
 		return p.schema, prevMetadataState, nil
-	}
-
-	// normalized backfill threads flatten on push
-	if options.Backfill {
-		p.pushFlattener = typeutils.NewFlattener(stream.ResolveColumnName)
 	}
 
 	if schema != nil {
@@ -566,10 +558,6 @@ func (p *Parquet) Close(ctx context.Context, finalMetadataState any) error {
 	return p.finalizeStreamStaging(ctx, p.currentStagingPrefix(), metadataState)
 }
 
-func (p *Parquet) FlattenOnPush() typeutils.Flattener {
-	return p.pushFlattener
-}
-
 // validate schema change & evolution and removes null records
 func (p *Parquet) FlattenAndCleanData(ctx context.Context, records []types.RawRecord) (bool, []types.RawRecord, any, error) {
 	if !p.stream.NormalizationEnabled() {
@@ -586,17 +574,18 @@ func (p *Parquet) FlattenAndCleanData(ctx context.Context, records []types.RawRe
 	// across all records so each column name is resolved only once.
 	batchFlattener := typeutils.NewFlattener(p.stream.ResolveColumnName)
 	err := utils.Concurrent(ctx, records, runtime.GOMAXPROCS(0)*16, func(_ context.Context, record types.RawRecord, idx int) error {
+		// Add common fields
 		maps.Copy(records[idx].Data, record.OlakeColumns)
-		if p.pushFlattener == nil {
-			flattenedRecord, err := batchFlattener.Flatten(record.Data)
-			if err != nil {
-				return fmt.Errorf("failed to flatten record at index %d, pq writer: %w", idx, err)
-			}
-			records[idx].Data = flattenedRecord
+		flattenedRecord, err := batchFlattener.Flatten(record.Data)
+		if err != nil {
+			return fmt.Errorf("failed to flatten record at index %d, pq writer: %w", idx, err)
 		}
 
+		// Store flattened result back to the record
+		records[idx].Data = flattenedRecord
+
 		if !diffFound.Load() {
-			for columnName, columnValue := range records[idx].Data {
+			for columnName, columnValue := range flattenedRecord {
 				detectedType := typeutils.TypeFromValue(columnValue)
 				if _, columnExist := p.schema[columnName]; !columnExist {
 					diffFound.Store(true)

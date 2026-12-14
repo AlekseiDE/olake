@@ -35,8 +35,6 @@ type Iceberg struct {
 	writer        Writer                   // writer instance
 	// unavailableValues recovers values the source could not send; nil unless the stream keeps a row index (pos or dv)
 	unavailableValues *unavailableValuesResolver
-	// pushFlattener is set on threads that flatten on push; its key cache lasts the thread.
-	pushFlattener typeutils.Flattener
 	// Why Schema On Thread Level?
 	// Schema on thread level is identical to the writer instance available in the Java server.
 	// It defines when to complete the Java writer and when schema evolution is required.
@@ -165,16 +163,7 @@ func (i *Iceberg) Setup(ctx context.Context, stream types.StreamInterface, _ any
 		i.unavailableValues = newUnavailableValuesResolver(options.ThreadID, i.stream, i.writer, indexThread, i.server.tableIndexClient)
 	}
 
-	// Only backfill threads flatten on push: a CDC record may need values recovered by source column name at flush.
-	if options.Backfill && stream.NormalizationEnabled() {
-		i.pushFlattener = typeutils.NewFlattener(stream.ResolveColumnName)
-	}
-
 	return schema, &metadataState, nil
-}
-
-func (i *Iceberg) FlattenOnPush() typeutils.Flattener {
-	return i.pushFlattener
 }
 
 func (i *Iceberg) Write(ctx context.Context, records []types.RawRecord) error {
@@ -354,13 +343,11 @@ func (i *Iceberg) FlattenAndCleanData(ctx context.Context, records []types.RawRe
 		batchFlattener := typeutils.NewFlattener(i.stream.ResolveColumnName)
 		diffThreadSchema := atomic.Bool{}
 		err := utils.Concurrent(ctx, records, runtime.GOMAXPROCS(0)*16, func(_ context.Context, record types.RawRecord, idx int) error {
-			if i.pushFlattener == nil { // else the record was flattened on push
-				flattenRecord, err := batchFlattener.Flatten(record.Data)
-				if err != nil {
-					return fmt.Errorf("failed to flatten record, iceberg writer: %w", err)
-				}
-				records[idx].Data = flattenRecord
+			flattenRecord, err := batchFlattener.Flatten(record.Data)
+			if err != nil {
+				return fmt.Errorf("failed to flatten record, iceberg writer: %w", err)
 			}
+			records[idx].Data = flattenRecord
 			maps.Copy(records[idx].Data, record.OlakeColumns)
 			// if schema difference is not detected, detect schema difference
 			if !diffThreadSchema.Load() {

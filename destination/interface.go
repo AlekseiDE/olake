@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/datazip-inc/olake/types"
-	"github.com/datazip-inc/olake/utils/typeutils"
 )
 
 type Config interface {
@@ -24,10 +23,6 @@ type Writer interface {
 	Setup(ctx context.Context, stream types.StreamInterface, schema any, opts *Options) (any, *types.MetadataState, error)
 	// write the records to the destination
 	Write(ctx context.Context, record []types.RawRecord) error
-	// FlattenOnPush returns the flattener the writer thread applies to each pushed record's Data, in push
-	// order on one goroutine, or nil to flatten at flush. Setup decides it. FlattenAndCleanData must not
-	// flatten such records again; it still adds their olake columns.
-	FlattenOnPush() typeutils.Flattener
 	// flatten data and validates thread schema (return true if thread schema is different w.r.t records)
 	FlattenAndCleanData(ctx context.Context, records []types.RawRecord) (bool, []types.RawRecord, any, error)
 	// EvolveSchema updates the schema based on changes.

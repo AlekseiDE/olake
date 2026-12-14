@@ -14,13 +14,13 @@ type Flattener interface {
 	Flatten(json types.Record) (types.Record, error)
 }
 
-// FlattenerImpl holds a key cache (sync.Map) so the resolve function is called
-// at most once per unique column name, not once per record. Create one flattener
-// per batch, or per thread when records are flattened as they are pushed.
+// FlattenerImpl holds a per-batch key cache (sync.Map) so the resolve function
+// is called at most once per unique column name per batch, not once per record.
+// Create one flattener per batch and reuse it across all records in that batch.
 type FlattenerImpl struct {
 	omitNilValues     bool
 	resolveColumnName func(string) string
-	keyCache          sync.Map // write-once per key, then read-only
+	keyCache          sync.Map // batch-scoped: write-once per key, then read-only
 }
 
 // NewFlattener returns a flattener that resolves record keys using the provided
