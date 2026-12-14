@@ -7,9 +7,11 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/datazip-inc/olake/constants"
+	"github.com/datazip-inc/olake/pkg/jdbc"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils/testutils/testhandler"
 	"github.com/datazip-inc/olake/utils/typeutils"
@@ -18,7 +20,7 @@ import (
 // mysqlPointWKB builds what MySQL returns for a geometry column: a 4-byte SRID
 // prefix followed by little-endian WKB.
 func mysqlPointWKB(x, y float64) []byte {
-	b := make([]byte, 4)
+	b := []byte{0, 0, 0, 0}
 	b = append(b, 1) // little-endian byte order marker
 	b = binary.LittleEndian.AppendUint32(b, 1)
 	b = binary.LittleEndian.AppendUint64(b, math.Float64bits(x))
@@ -420,7 +422,10 @@ func TestMySQLGetStreamNames(t *testing.T) {
 	testCases := []struct {
 		name   string
 		tables []string
-		want   []string
+		// discovered, when set, answers the discover query through sqlmock instead of a live MySQL.
+		discovered *sqlmock.Rows
+		want       []string
+		wantErr    string
 	}{
 		{
 			name: "lists the tables of the configured database",
@@ -433,23 +438,45 @@ func TestMySQLGetStreamNames(t *testing.T) {
 		{
 			name: "a database without tables has no streams",
 		},
+		{
+			name:       "lists the tables the discover query returns",
+			discovered: sqlmock.NewRows([]string{"TABLE_NAME", "TABLE_SCHEMA"}).AddRow("users", "olake").AddRow("orders", "olake"),
+			want:       []string{"users", "orders"},
+		},
+		{
+			name:       "a row error fails discovery instead of returning the tables read so far",
+			discovered: sqlmock.NewRows([]string{"TABLE_NAME", "TABLE_SCHEMA"}).AddRow("users", "olake").AddRow("orders", "olake").RowError(1, errors.New("connection reset")),
+			wantErr:    "failed to iterate tables: connection reset",
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			config := testConfig(testhandler.New(t))
-			m := &MySQL{config: config}
-			require.NoError(t, m.Setup(t.Context()))
-			t.Cleanup(func() { _ = m.Close() })
-			for _, table := range tc.tables {
-				_, err := m.client.ExecContext(t.Context(), table)
-				require.NoError(t, err)
+			var m *MySQL
+			if tc.discovered != nil {
+				var mock sqlmock.Sqlmock
+				m, mock = newMockMySQL(t)
+				m.config = &Config{Database: "olake"}
+				mock.ExpectQuery(jdbc.MySQLDiscoverTablesQuery()).WithArgs("olake").WillReturnRows(tc.discovered)
+			} else {
+				m = &MySQL{config: testConfig(testhandler.New(t))}
+				require.NoError(t, m.Setup(t.Context()))
+				t.Cleanup(func() { _ = m.Close() })
+				for _, table := range tc.tables {
+					_, err := m.client.ExecContext(t.Context(), table)
+					require.NoError(t, err)
+				}
 			}
 
 			got, err := m.GetStreamNames(t.Context())
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				require.Nil(t, got)
+				return
+			}
 			require.NoError(t, err)
 			want := make([]types.StreamID, 0, len(tc.want))
 			for _, name := range tc.want {
-				want = append(want, types.StreamID{Namespace: config.Database, Name: name})
+				want = append(want, types.StreamID{Namespace: m.config.Database, Name: name})
 			}
 			require.ElementsMatch(t, want, got)
 		})

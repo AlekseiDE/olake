@@ -216,11 +216,38 @@ var (
 	}
 )
 
-// ExecuteQueryJSON executes Kafka queries for testing based on the operation type
+// ExecuteQueryJSON runs operation on the JSON topics. A source-wide operation (the cases below) runs
+// once; any other operation is a topic operation and runs on every table in conf.Tables, in key
+// order, through ExecuteTableQueryJSON.
 func ExecuteQueryJSON(ctx context.Context, t *testing.T, conf *testutils.TestConfig, operation string) {
 	t.Helper()
 
-	topic := conf.GetTableName()
+	client, err := kgo.NewClient(kgo.SeedBrokers(kafkaJSONIntegrationBroker))
+	require.NoError(t, err)
+	defer client.Close()
+
+	switch operation {
+	case "drop-all":
+		deleteAllKafkaTopics(ctx, t, client)
+
+	case "stop_rebalance":
+		stopRebalanceTrigger()
+		t.Logf("stopped rebalance trigger consumer")
+
+	default:
+		for _, tableKey := range conf.TableKeys(t) {
+			ExecuteTableQueryJSON(ctx, t, conf, tableKey, operation)
+		}
+		return
+	}
+}
+
+// ExecuteTableQueryJSON runs a topic operation on the one topic keyed by tableKey, named with
+// conf.TableName(tableKey).
+func ExecuteTableQueryJSON(ctx context.Context, t *testing.T, conf *testutils.TestConfig, tableKey, operation string) {
+	t.Helper()
+
+	topic := conf.TableName(tableKey)
 	kafkaJSONBroker := kafkaJSONIntegrationBroker
 
 	// kafka client
@@ -243,16 +270,8 @@ func ExecuteQueryJSON(ctx context.Context, t *testing.T, conf *testutils.TestCon
 	case "drop":
 		deleteKafkaTopic(ctx, t, client, topic)
 
-	case "drop-all":
-		deleteAllKafkaTopics(ctx, t, client)
-
 	case "add":
-		// 5 messages inserted with different partitions
-		for partition := range int32(partitionCount) {
-			writeMessagesWithRetry(ctx, t, client, &kgo.Record{Key: jsonKey, Value: jsonValue, Partition: partition})
-		}
-		writeMessagesWithRetry(ctx, t, client, &kgo.Record{Key: jsonKey, Value: jsonFilterValue})
-		t.Logf("Added 6 messages to topic '%s' (one per partition and one for filters)", topic)
+		addJSONMessages(ctx, t, client, topic, jsonValue)
 
 	case "update":
 		writeMessagesWithRetry(ctx, t, client, &kgo.Record{Key: jsonKey, Value: jsonUpdatedValue})
@@ -271,10 +290,6 @@ func ExecuteQueryJSON(ctx context.Context, t *testing.T, conf *testutils.TestCon
 	case "insert_rebalance":
 		addRebalanceBulkMessages(ctx, t, client, topic)
 		startRebalanceTrigger(ctx, t, suiteConsumerGroup(t, conf), topic, conf.GetFilePath("stats.json"))
-
-	case "stop_rebalance":
-		stopRebalanceTrigger()
-		t.Logf("stopped rebalance trigger consumer")
 
 	case "upsert_add":
 		writeMessagesWithRetry(ctx, t, client, &kgo.Record{Key: upsertKey, Value: upsertAdd, Partition: 0})
@@ -332,6 +347,39 @@ func ExecuteQueryJSON(ctx context.Context, t *testing.T, conf *testutils.TestCon
 	default:
 		t.Fatalf("unsupported operation: %s", operation)
 	}
+}
+
+// addAvroMessages seeds an Avro topic with the base schema: one message of value and one message the filter drops.
+func addAvroMessages(ctx context.Context, t *testing.T, client *kgo.Client, topic string, value map[string]interface{}) {
+	t.Helper()
+	codec, err := goavro.NewCodec(avroSchema)
+	require.NoError(t, err)
+	schemaID := registerSchemaWithRetry(t, avroSchemaRegistryURL, topic, avroSchema)
+
+	encodeAndWriteAvro(ctx, t, client, codec, schemaID, avroKey, value, topic)
+	encodeAndWriteAvro(ctx, t, client, codec, schemaID, avroKey, avroFilterValue, topic)
+	t.Logf("Added 2 messages to topic '%s' (one valid for sync and one filtered out)", topic)
+}
+
+// updateAvroMessage writes one message of value with the updated schema, which evolves the topic's schema.
+func updateAvroMessage(ctx context.Context, t *testing.T, client *kgo.Client, topic string, value map[string]interface{}) {
+	t.Helper()
+	codec, err := goavro.NewCodec(updatedAvroSchema)
+	require.NoError(t, err)
+	schemaID := registerSchemaWithRetry(t, avroSchemaRegistryURL, topic, updatedAvroSchema)
+
+	encodeAndWriteAvro(ctx, t, client, codec, schemaID, avroKey, value, topic)
+	t.Logf("Added 1 updated message to topic '%s'", topic)
+}
+
+// addJSONMessages seeds a topic: one message of value on each partition and one message the filter drops.
+func addJSONMessages(ctx context.Context, t *testing.T, client *kgo.Client, topic string, value []byte) {
+	t.Helper()
+	for partition := range int32(partitionCount) {
+		writeMessagesWithRetry(ctx, t, client, &kgo.Record{Key: jsonKey, Value: value, Partition: partition})
+	}
+	writeMessagesWithRetry(ctx, t, client, &kgo.Record{Key: jsonKey, Value: jsonFilterValue})
+	t.Logf("Added 6 messages to topic '%s' (one per partition and one for filters)", topic)
 }
 
 // addRebalanceBulkMessages writes a large batch of messages to a single partition for rebalance tests.
@@ -425,11 +473,34 @@ func stopRebalanceTrigger() {
 	}
 }
 
-// ExecuteQueryAvro executes Kafka queries for testing based on the operation type
+// ExecuteQueryAvro runs operation on the Avro topics. A source-wide operation (the cases below) runs
+// once; any other operation is a topic operation and runs on every table in conf.Tables, in key
+// order, through ExecuteTableQueryAvro.
 func ExecuteQueryAvro(ctx context.Context, t *testing.T, conf *testutils.TestConfig, operation string) {
 	t.Helper()
 
-	topic := conf.GetTableName()
+	client, err := kgo.NewClient(kgo.SeedBrokers(kafkaAvroIntegrationBroker))
+	require.NoError(t, err)
+	defer client.Close()
+
+	switch operation {
+	case "drop-all":
+		deleteAllKafkaTopics(ctx, t, client)
+
+	default:
+		for _, tableKey := range conf.TableKeys(t) {
+			ExecuteTableQueryAvro(ctx, t, conf, tableKey, operation)
+		}
+		return
+	}
+}
+
+// ExecuteTableQueryAvro runs a topic operation on the one topic keyed by tableKey, named with
+// conf.TableName(tableKey).
+func ExecuteTableQueryAvro(ctx context.Context, t *testing.T, conf *testutils.TestConfig, tableKey, operation string) {
+	t.Helper()
+
+	topic := conf.TableName(tableKey)
 	kafkaAvroBroker := kafkaAvroIntegrationBroker
 	// kafka client
 	client, err := kgo.NewClient(
@@ -451,28 +522,11 @@ func ExecuteQueryAvro(ctx context.Context, t *testing.T, conf *testutils.TestCon
 	case "drop":
 		deleteKafkaTopic(ctx, t, client, topic)
 
-	case "drop-all":
-		deleteAllKafkaTopics(ctx, t, client)
-
 	case "add":
-		// avro codec
-		codec, err := goavro.NewCodec(avroSchema)
-		require.NoError(t, err)
-		schemaID := registerSchemaWithRetry(t, avroSchemaRegistryURL, topic, avroSchema)
-
-		// avro messages written
-		encodeAndWriteAvro(ctx, t, client, codec, schemaID, avroKey, avroValue, topic)
-		encodeAndWriteAvro(ctx, t, client, codec, schemaID, avroKey, avroFilterValue, topic)
-		t.Logf("Added 2 messages to topic '%s' (one valid for sync and one filtered out)", topic)
+		addAvroMessages(ctx, t, client, topic, avroValue)
 
 	case "update":
-		codec, err := goavro.NewCodec(updatedAvroSchema)
-		require.NoError(t, err)
-		schemaID := registerSchemaWithRetry(t, avroSchemaRegistryURL, topic, updatedAvroSchema)
-
-		// avro message written with new schema
-		encodeAndWriteAvro(ctx, t, client, codec, schemaID, avroKey, avroUpdatedValue, topic)
-		t.Logf("Added 1 updated message to topic '%s'", topic)
+		updateAvroMessage(ctx, t, client, topic, avroUpdatedValue)
 
 	case "upsert_add":
 		codec, err := goavro.NewCodec(avroSchema)
@@ -510,6 +564,14 @@ func deleteKafkaTopic(ctx context.Context, t *testing.T, client *kgo.Client, top
 	require.NoError(t, err, "failed to delete topic '%s'", topic)
 
 	ensureTopicDeletion(ctx, t, client, topic)
+}
+
+// deleteKafkaTopics runs deleteKafkaTopic on each named topic.
+func deleteKafkaTopics(ctx context.Context, t *testing.T, client *kgo.Client, topics []string) {
+	t.Helper()
+	for _, topic := range topics {
+		deleteKafkaTopic(ctx, t, client, topic)
+	}
 }
 
 // deleteAllKafkaTopics deletes every topic kafka discover would enumerate. Kafka has no delete-all,

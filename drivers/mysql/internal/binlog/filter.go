@@ -482,7 +482,7 @@ func decodeRawString(b []byte) (string, error) {
 // five with U+FFFD, which is not reversible.
 var mysqlLatin1Decode = func() (t [256]rune) {
 	for i := range t {
-		t[i] = charmap.Windows1252.DecodeByte(byte(i)) //nolint:gosec // i < 256
+		t[i] = charmap.Windows1252.DecodeByte(byte(i))
 	}
 	t[0x81], t[0x8D], t[0x8F], t[0x90], t[0x9D] = 0x81, 0x8D, 0x8F, 0x90, 0x9D
 	return t
@@ -516,7 +516,7 @@ func isBinaryCollation(collationID uint64) bool {
 	if collationID > math.MaxInt32 {
 		return false
 	}
-	coll, _ := charset.GetCollationByID(int(collationID)) //nolint:gosec // bounds checked above
+	coll, _ := charset.GetCollationByID(int(collationID))
 	return coll != nil && coll.CharsetName == charset.CharsetBin
 }
 
@@ -585,7 +585,7 @@ func decodeBytesToString(b []byte, collationID uint64) (string, error) {
 	if collationID > math.MaxInt32 {
 		return string(b), nil
 	}
-	coll, _ := charset.GetCollationByID(int(collationID)) //nolint:gosec // bounds checked above
+	coll, _ := charset.GetCollationByID(int(collationID))
 	if coll == nil {
 		return string(b), nil
 	}

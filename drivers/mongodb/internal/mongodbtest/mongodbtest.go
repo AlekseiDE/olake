@@ -1,4 +1,5 @@
-// Package mongodbtest gives each unit test its own database on the MongoDB replica set the integration suites share.
+// Package mongodbtest gives each unit test its own database on the MongoDB replica set the integration suites share,
+// or on the sharded cluster of the same compose file.
 package mongodbtest
 
 import (
@@ -12,14 +13,17 @@ import (
 	"github.com/datazip-inc/olake/utils/testutils/testhandler"
 )
 
-// The root user of drivers/mongodb/docker-compose.yml, whose replica set the integration suites share.
+// The root user of drivers/mongodb/docker-compose.yml, on its replica set and on its sharded cluster.
 const (
 	User     = "admin"
 	Password = "password"
 )
 
 // Source gives each test its own database on the shared single-node replica set, so change streams work.
-var Source testhandler.Source = mongoSource{}
+var Source testhandler.Source = mongoSource{service: mongoService}
+
+// Sharded gives each test its own database on the sharded cluster: a config server, two shards and mongos.
+var Sharded testhandler.Source = mongoSource{service: shardedService}
 
 var mongoService = &testhandler.Service{
 	Container: "primary_mongo",
@@ -41,10 +45,32 @@ var mongoService = &testhandler.Service{
 	},
 }
 
-type mongoSource struct{}
+var shardedService = &testhandler.Service{
+	Container: "sharded_mongo",
+	Port:      27030,
+	Target:    "olake.mongodb.start",
+	Ready: func(ctx context.Context, s *testhandler.Service) error {
+		return connect(ctx, s, func(client *mongo.Client) error {
+			var shards struct {
+				Shards []bson.Raw `bson:"shards"`
+			}
+			if err := client.Database("admin").RunCommand(ctx, bson.D{{Key: "listShards", Value: 1}}).Decode(&shards); err != nil {
+				return err
+			}
+			if len(shards.Shards) < 2 {
+				return errors.New("mongos lists fewer than two shards yet")
+			}
+			return nil
+		})
+	},
+}
 
-func (mongoSource) Service() *testhandler.Service {
-	return mongoService
+type mongoSource struct {
+	service *testhandler.Service
+}
+
+func (s mongoSource) Service() *testhandler.Service {
+	return s.service
 }
 
 // Create does nothing: MongoDB creates a database on its first write.
@@ -52,13 +78,13 @@ func (mongoSource) Create(context.Context, string) error {
 	return nil
 }
 
-func (mongoSource) Drop(ctx context.Context, database string) error {
-	return connect(ctx, mongoService, func(client *mongo.Client) error {
+func (s mongoSource) Drop(ctx context.Context, database string) error {
+	return connect(ctx, s.service, func(client *mongo.Client) error {
 		return client.Database(database).Drop(ctx)
 	})
 }
 
-// connect runs use with a root client of the member itself: the replica set advertises host.docker.internal,
+// connect runs use with a root client of the service itself: the replica set advertises host.docker.internal,
 // which a client on the host may not resolve.
 func connect(ctx context.Context, s *testhandler.Service, use func(*mongo.Client) error) error {
 	client, err := mongo.Connect(ctx, options.Client().ApplyURI("mongodb://"+s.Addr()+"/?directConnection=true").

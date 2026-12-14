@@ -1,1 +1,15 @@
-{"selected_streams":{"DB2INST1":[{"partition_regex":"","stream_name":"TEST_TABLE_OLAKE_${SUITE}","sync_mode":"incremental","cursor_field":"COL_BIGINT"}]}}
+{
+    "${namespace:-DB2INST1}": [
+        {
+            "partition_regex": "${partition_regex:-}",
+            "stream_name": "TEST_TABLE_OLAKE_${TABLE}_${SUITE}",
+            "sync_mode": "${sync_mode:-incremental}",
+            "cursor_field": "${cursor_field:-COL_BIGINT}",
+            "filter_config": "${filter_config}",
+            "normalization": "${normalization}",
+            "update_type": "${update_type}",
+            "append_mode": "${append_mode}",
+            "dedup_keys": "${dedup_keys}"
+        }
+    ]
+}

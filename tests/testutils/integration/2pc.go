@@ -17,8 +17,6 @@ import (
 func (th *TestHandler) Test2PCIntegration(t *testing.T) {
 	ctx := t.Context()
 
-	currentTestTable := th.GetTableName()
-
 	t.Run("Sync", func(t *testing.T) {
 		th.ExecuteQuery(ctx, t, th.TestConfig, "drop")
 		th.ExecuteQuery(ctx, t, th.TestConfig, "create")
@@ -28,7 +26,7 @@ func (th *TestHandler) Test2PCIntegration(t *testing.T) {
 		if err := th.IsolateDestinationDB(); err != nil {
 			t.Fatalf("failed to isolate the destination database in the catalog: %s", err)
 		}
-		if err := testutils.UpdateSelectedStreams(th.TestConfig, th.Namespace, th.PartitionRegex, th.FilterConfig, []string{currentTestTable}, []string{th.ColumnToExclude}); err != nil {
+		if err := th.selectTablesWith(th.tables(), false); err != nil {
 			t.Fatalf("failed to enable normalization and partition regex in the catalog: %s", err)
 		}
 		t.Logf("Enabled normalization and added partition regex in %s", th.Catalog())
@@ -41,20 +39,20 @@ func (th *TestHandler) Test2PCIntegration(t *testing.T) {
 			{"Arrow", true},
 		}
 
-		if !slices.Contains(constants.SkipCDCDrivers, constants.DriverType(th.TestConfig.Driver)) {
+		if !slices.Contains(constants.SkipCDCDrivers, constants.DriverType(th.Driver)) {
 			for _, wt := range writerTypes {
 				t.Run(fmt.Sprintf("Iceberg (%s) 2PC CDC Recovery tests", wt.name), func(t *testing.T) {
-					if err := th.IcebergWriter(ctx, t, currentTestTable, wt.useArrow, th.Iceberg2PCCDCRecovery); err != nil {
+					if err := th.IcebergWriter(ctx, t, wt.useArrow, th.Iceberg2PCCDCRecovery); err != nil {
 						t.Fatalf("Iceberg (%s) 2PC CDC Recovery tests failed: %v", wt.name, err)
 					}
 				})
 			}
 		}
 
-		if th.TestConfig.Driver != string(constants.Kafka) {
+		if th.Driver != string(constants.Kafka) {
 			for _, wt := range writerTypes {
 				t.Run(fmt.Sprintf("Iceberg (%s) 2PC Incremental Recovery tests", wt.name), func(t *testing.T) {
-					if err := th.IcebergWriter(ctx, t, currentTestTable, wt.useArrow, th.Iceberg2PCIncrementalRecovery); err != nil {
+					if err := th.IcebergWriter(ctx, t, wt.useArrow, th.Iceberg2PCIncrementalRecovery); err != nil {
 						t.Fatalf("Iceberg (%s) 2PC Incremental Recovery tests failed: %v", wt.name, err)
 					}
 				})
@@ -62,11 +60,11 @@ func (th *TestHandler) Test2PCIntegration(t *testing.T) {
 		}
 
 		if testutils.KeepTestData() {
-			t.Logf("keeping %s 2PC sync test data (%s) is set", th.TestConfig.Driver, testutils.KeepTestDataEnvVar)
+			t.Logf("keeping %s 2PC sync test data (%s) is set", th.Driver, testutils.KeepTestDataEnvVar)
 			return
 		}
-		th.TestConfig.ExecuteQuery(ctx, t, th.TestConfig, "drop")
-		t.Logf("%s 2PC sync test cleanup", th.TestConfig.Driver)
+		th.ExecuteQuery(ctx, t, th.TestConfig, "drop")
+		t.Logf("%s 2PC sync test cleanup", th.Driver)
 	})
 }
 
@@ -77,34 +75,32 @@ func (th *TestHandler) Test2PCIntegration(t *testing.T) {
 func (th *TestHandler) Iceberg2PCCDCRecovery(
 	ctx context.Context,
 	t *testing.T,
-	testTable string,
 ) error {
 	t.Log("Starting Iceberg 2PC CDC Recovery tests")
-
 	th.resetTable(ctx, t)
 
 	// Drop the Iceberg table before the first sync, so stale rows and the olake_2pc table property
 	// left by a previous run can't leak into this run's recovery timeline.
-	testutils.DropIcebergTable(t, testTable, th.TestConfig.DestinationDB)
+	testutils.DropIcebergTables(t, th.TableNames(), th.DestinationDB)
 
 	twoPCCDCTestCases := []syncTestCase{
 		{
-			name:                     testutils.Ternary(th.TestConfig.Driver == string(constants.Kafka), "CDC - initial load", "Full-Refresh").(string),
+			name:                     testutils.Ternary(th.Driver == string(constants.Kafka), "CDC - initial load", "Full-Refresh").(string),
 			operation:                "",
 			useState:                 false,
-			opSymbol:                 testutils.Ternary(th.TestConfig.Driver == string(constants.Kafka), "c", "r").(string),
-			expected:                 th.ExpectedData,
+			opSymbol:                 testutils.Ternary(th.Driver == string(constants.Kafka), "c", "r").(string),
+			expected:                 th.ExpectedData(),
 			verifyNoDuplicates:       true,
 			expectedRowCountByOpType: 5,
 		},
 		{
 			name:                     "CDC - insert",
-			operation:                testutils.Ternary(th.TestConfig.Driver == string(constants.Kafka), "add", "insert").(string),
+			operation:                testutils.Ternary(th.Driver == string(constants.Kafka), "add", "insert").(string),
 			useState:                 true,
 			opSymbol:                 "c",
-			expected:                 th.ExpectedData,
-			preSetup:                 testutils.Ternary(th.TestConfig.Driver == string(constants.Kafka), []func(*testutils.TestConfig) error{}, []func(*testutils.TestConfig) error{testutils.SaveStateFile}).([]func(*testutils.TestConfig) error),
-			verifyNoDuplicates:       th.TestConfig.Driver == string(constants.Kafka),
+			expected:                 th.ExpectedData(),
+			preSetup:                 testutils.Ternary(th.Driver == string(constants.Kafka), []func(*testutils.TestConfig) error{}, []func(*testutils.TestConfig) error{testutils.SaveStateFile}).([]func(*testutils.TestConfig) error),
+			verifyNoDuplicates:       th.Driver == string(constants.Kafka),
 			expectedRowCountByOpType: 10,
 		},
 		{
@@ -117,10 +113,10 @@ func (th *TestHandler) Iceberg2PCCDCRecovery(
 			operation:                "insert_2pc",
 			useState:                 true,
 			opSymbol:                 "c",
-			expected:                 th.ExpectedData,
+			expected:                 th.ExpectedData(),
 			verifyNoDuplicates:       true,
-			expectedRowCountByOpType: int64(testutils.Ternary(th.TestConfig.Driver == string(constants.Kafka), 11, 1).(int)),
-			preSetup:                 testutils.Ternary(th.TestConfig.Driver == string(constants.Kafka), []func(*testutils.TestConfig) error{}, []func(*testutils.TestConfig) error{testutils.RestoreStateFile}).([]func(*testutils.TestConfig) error),
+			expectedRowCountByOpType: int64(testutils.Ternary(th.Driver == string(constants.Kafka), 11, 1).(int)),
+			preSetup:                 testutils.Ternary(th.Driver == string(constants.Kafka), []func(*testutils.TestConfig) error{}, []func(*testutils.TestConfig) error{testutils.RestoreStateFile}).([]func(*testutils.TestConfig) error),
 		},
 		{
 			// After the recovery sync advanced state to the committed metadata LSN,
@@ -128,12 +124,13 @@ func (th *TestHandler) Iceberg2PCCDCRecovery(
 			name:                     "CDC - Post Recovery Sync",
 			useState:                 true,
 			opSymbol:                 "c",
-			expected:                 th.ExpectedData,
+			expected:                 th.ExpectedData(),
 			verifyNoDuplicates:       true,
-			expectedRowCountByOpType: int64(testutils.Ternary(th.TestConfig.Driver == string(constants.Kafka), 12, 2).(int)),
+			expectedRowCountByOpType: int64(testutils.Ternary(th.Driver == string(constants.Kafka), 12, 2).(int)),
 		},
 	}
 
+	scenario := th.newScenario()
 	for _, tc := range twoPCCDCTestCases {
 		if passed := t.Run(tc.name, func(t *testing.T) {
 			for _, preSetup := range tc.preSetup {
@@ -143,7 +140,7 @@ func (th *TestHandler) Iceberg2PCCDCRecovery(
 			}
 
 			if err := th.runSyncAndVerify(
-				ctx, t, testTable, tc.useState, "iceberg",
+				ctx, t, scenario, tc.useState, "iceberg",
 				tc.operation, tc.opSymbol, tc.expected,
 				tc.name != "Full-Refresh",
 			); err != nil {
@@ -151,7 +148,7 @@ func (th *TestHandler) Iceberg2PCCDCRecovery(
 			}
 
 			if tc.verifyNoDuplicates {
-				VerifyIcebergNoDuplicates(ctx, t, testTable, th.TestConfig.DestinationDB, tc.opSymbol, tc.expectedRowCountByOpType)
+				VerifyIcebergTablesNoDuplicates(ctx, t, scenario.activeTableNames(), th.DestinationDB, tc.opSymbol, tc.expectedRowCountByOpType)
 			}
 		}); !passed {
 			t.Logf("stopping this scenario after %q failed; the remaining cases depend on the state it did not write", tc.name)
@@ -160,8 +157,8 @@ func (th *TestHandler) Iceberg2PCCDCRecovery(
 	}
 
 	t.Log("Iceberg 2PC CDC Recovery tests completed successfully")
-	testutils.DropIcebergTable(t, testTable, th.TestConfig.DestinationDB)
-	t.Logf("Dropped Iceberg table after 2PC CDC tests: %s", testTable)
+	testutils.DropIcebergTables(t, th.TableNames(), th.DestinationDB)
+	t.Logf("Dropped Iceberg table after 2PC CDC tests: %s", th.TableNames())
 	return nil
 }
 
@@ -174,18 +171,16 @@ func (th *TestHandler) Iceberg2PCCDCRecovery(
 func (th *TestHandler) Iceberg2PCIncrementalRecovery(
 	ctx context.Context,
 	t *testing.T,
-	testTable string,
 ) error {
 	t.Log("Starting Iceberg 2PC Incremental Recovery tests")
-
 	th.resetTable(ctx, t)
 
 	// Drop the Iceberg table before the first sync, so stale rows and the olake_2pc table
 	// property left by a previous run can't leak into this run's recovery timeline.
-	testutils.DropIcebergTable(t, testTable, th.TestConfig.DestinationDB)
+	testutils.DropIcebergTables(t, th.TableNames(), th.DestinationDB)
 
 	// Patch the catalog: set sync_mode = incremental, cursor_field
-	if err := updateStreamConfig(th.TestConfig, th.TestConfig.Namespace, testTable, "incremental", th.TestConfig.CursorField); err != nil {
+	if err := th.updateStreamsConfig("incremental"); err != nil {
 		return fmt.Errorf("failed to patch the catalog for incremental: %s", err)
 	}
 
@@ -195,7 +190,7 @@ func (th *TestHandler) Iceberg2PCIncrementalRecovery(
 			operation:                "",
 			useState:                 false,
 			opSymbol:                 "r",
-			expected:                 th.ExpectedData,
+			expected:                 th.ExpectedData(),
 			verifyNoDuplicates:       true,
 			expectedRowCountByOpType: 5,
 		},
@@ -204,7 +199,7 @@ func (th *TestHandler) Iceberg2PCIncrementalRecovery(
 			operation: "insert",
 			useState:  true,
 			opSymbol:  "u",
-			expected:  th.ExpectedData,
+			expected:  th.ExpectedData(),
 			preSetup: []func(*testutils.TestConfig) error{
 				testutils.SaveStateFile,
 			},
@@ -218,7 +213,7 @@ func (th *TestHandler) Iceberg2PCIncrementalRecovery(
 			operation:                "insert_2pc",
 			useState:                 true,
 			opSymbol:                 "u",
-			expected:                 th.ExpectedData,
+			expected:                 th.ExpectedData(),
 			verifyNoDuplicates:       true,
 			expectedRowCountByOpType: 1,
 			preSetup: []func(*testutils.TestConfig) error{
@@ -231,12 +226,13 @@ func (th *TestHandler) Iceberg2PCIncrementalRecovery(
 			name:                     "Incremental - Post Recovery Sync",
 			useState:                 true,
 			opSymbol:                 "u",
-			expected:                 th.ExpectedData,
+			expected:                 th.ExpectedData(),
 			verifyNoDuplicates:       true,
 			expectedRowCountByOpType: 2, // insert row + insert_2pc row, both unique by _olake_id
 		},
 	}
 
+	scenario := th.newScenario()
 	for _, tc := range twoPCIncrementalTestCases {
 		if passed := t.Run(tc.name, func(t *testing.T) {
 			for _, preSetup := range tc.preSetup {
@@ -246,7 +242,7 @@ func (th *TestHandler) Iceberg2PCIncrementalRecovery(
 			}
 
 			if err := th.runSyncAndVerify(
-				ctx, t, testTable, tc.useState, "iceberg",
+				ctx, t, scenario, tc.useState, "iceberg",
 				tc.operation, tc.opSymbol, tc.expected,
 				false,
 			); err != nil {
@@ -254,7 +250,7 @@ func (th *TestHandler) Iceberg2PCIncrementalRecovery(
 			}
 
 			if tc.verifyNoDuplicates {
-				VerifyIcebergNoDuplicates(ctx, t, testTable, th.TestConfig.DestinationDB, tc.opSymbol, tc.expectedRowCountByOpType)
+				VerifyIcebergTablesNoDuplicates(ctx, t, scenario.activeTableNames(), th.DestinationDB, tc.opSymbol, tc.expectedRowCountByOpType)
 			}
 		}); !passed {
 			t.Logf("stopping this scenario after %q failed; the remaining cases depend on the state it did not write", tc.name)
@@ -263,7 +259,7 @@ func (th *TestHandler) Iceberg2PCIncrementalRecovery(
 	}
 
 	t.Log("Iceberg 2PC Incremental Recovery tests completed successfully")
-	testutils.DropIcebergTable(t, testTable, th.TestConfig.DestinationDB)
-	t.Logf("Dropped Iceberg table after 2PC Incremental tests: %s", testTable)
+	testutils.DropIcebergTables(t, th.TableNames(), th.DestinationDB)
+	t.Logf("Dropped Iceberg table after 2PC Incremental tests: %s", th.TableNames())
 	return nil
 }

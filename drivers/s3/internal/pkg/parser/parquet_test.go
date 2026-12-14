@@ -1396,6 +1396,53 @@ func TestParquetParser_FlatNullableColumns(t *testing.T) {
 	}
 }
 
+func TestParquetParserStreamRecords(t *testing.T) {
+	type row struct {
+		Amount [16]byte `parquet:"amount,decimal(2:38)"`
+	}
+
+	testCases := []struct {
+		name     string
+		amount   [16]byte
+		expected string
+	}{
+		{
+			// big-endian two's complement of -12345: the set top bit marks it negative
+			name:     "negative fixed width decimal",
+			amount:   [16]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xcf, 0xc7},
+			expected: "-123.45",
+		},
+		{
+			name:     "positive fixed width decimal",
+			amount:   [16]byte{14: 0x30, 15: 0x39},
+			expected: "123.45",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			writer := pq.NewGenericWriter[row](&buf)
+			_, err := writer.Write([]row{{Amount: tc.amount}})
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+
+			parser := NewParquetParser(ParquetConfig{}, types.NewStream("decimals", "decimals", nil))
+			var got []map[string]any
+			require.NoError(t, parser.StreamRecords(context.Background(), bytes.NewReader(buf.Bytes()),
+				func(_ context.Context, rec map[string]any) error {
+					got = append(got, rec)
+					return nil
+				}))
+
+			want, err := typeutils.ReformatDecimal(types.DecimalOf(38, 2), tc.expected)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.Equal(t, want, got[0]["amount"])
+		})
+	}
+}
+
 // BenchmarkStreamRecords measures decode throughput of the batched reader at several read
 // batch sizes, plus a "legacy" baseline that replicates the pre-batching parser (whole row
 // group materialized column-major, rows reconstructed by index). The batch sizes climb past a

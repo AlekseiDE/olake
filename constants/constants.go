@@ -1,6 +1,7 @@
 package constants
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"strconv"
@@ -80,6 +81,9 @@ const (
 	ArrowDeleteFileSizeTestEnv        = "OLAKE_TEST_ARROW_DELETE_FILE_SIZE_MB"
 	UnavailableValuesCacheSizeTestEnv = "OLAKE_TEST_UNAVAILABLE_VALUES_CACHE_MB"
 
+	// The integration tests set this, in seconds, to retry fast; unset, the first retry waits DefaultRetryTimeout.
+	RetryWaitTestEnv = "OLAKE_TEST_RETRY_WAIT_SECONDS"
+
 	// Index store constants
 	IndexDBDir                = "OLAKE_INDEX_DB_DIR"
 	IndexDBCacheSizePerStream = "OLAKE_INDEX_DB_CACHE_SIZE"
@@ -94,14 +98,17 @@ const (
 	UnavailableValue = "__olake_unavailable_value__"
 )
 
+// intFromEnv is the positive integer the env var sets, or 0 when it sets none.
+func intFromEnv(env string) int64 {
+	if value, err := strconv.ParseInt(os.Getenv(env), 10, 64); err == nil && value > 0 {
+		return value
+	}
+	return 0
+}
+
 // SizeFromEnv is the size in MB the env var sets, in bytes, or defaultBytes when it is not a positive integer.
 func SizeFromEnv(env string, defaultBytes int64) int64 {
-	if value := os.Getenv(env); value != "" {
-		if sizeMB, err := strconv.ParseInt(value, 10, 64); err == nil && sizeMB > 0 {
-			return sizeMB * 1024 * 1024
-		}
-	}
-	return defaultBytes
+	return cmp.Or(intFromEnv(env)*1024*1024, defaultBytes)
 }
 
 var (
@@ -109,6 +116,9 @@ var (
 	EffectiveParquetSize = SizeFromEnv(EffectiveParquetSizeTestEnv, int64(256)*1024*1024*int64(8))
 	// MaxDestinationBatchBytes is the maximum source bytes held in a writer thread buffer before flush.
 	MaxDestinationBatchBytes = SizeFromEnv(MaxDestinationBatchTestEnv, int64(1)*1024*1024*1024) // 1 GB
+	// RetryWait is the wait before a sync's first retry: the whole seconds RetryWaitTestEnv sets, or
+	// DefaultRetryTimeout when it is not a positive integer.
+	RetryWait = cmp.Or(time.Duration(intFromEnv(RetryWaitTestEnv))*time.Second, DefaultRetryTimeout)
 )
 
 // DriverType identifies a source/destination driver.
@@ -147,6 +157,7 @@ var DriversRequiringIncrementalFormatter = []DriverType{Oracle, DB2, MSSQL}
 var RESTCatalogs = []string{
 	"rest",
 	"lakekeeper",
+	"seaweedfs",
 	"nessie",
 	"s3tables",
 	"unity",

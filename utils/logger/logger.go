@@ -140,8 +140,55 @@ func FileLoggerWithPath(content any, path string) error {
 	return nil
 }
 
-func StatsLogger(ctx context.Context, statsFunc func() (int64, int64, int64, int64)) {
+// writeStats writes the current sync stats to stats.json, and uploads the file for S3 jobs.
+func writeStats(ctx context.Context, startTime time.Time, statsFunc func() (int64, int64, int64, int64)) {
+	runningThreads, recordsToSync, syncedRecords, bytesRead := statsFunc()
+	speed := float64(syncedRecords) / time.Since(startTime).Seconds()
+	timeElapsed := time.Since(startTime).Seconds()
+	remainingRecords := recordsToSync - syncedRecords
+	estimatedSeconds := "Not Determined"
+	if speed > 0 && remainingRecords >= 0 {
+		estimatedSeconds = fmt.Sprintf("%.2f s", float64(remainingRecords)/speed)
+	}
+	stats := map[string]interface{}{
+		"Writer Threads":           runningThreads,
+		"Synced Records":           syncedRecords,
+		"Bytes Read":               bytesRead,
+		"Speed":                    fmt.Sprintf("%.2f rps", speed),
+		"Seconds Elapsed":          fmt.Sprintf("%.2f", timeElapsed),
+		"Estimated Remaining Time": estimatedSeconds,
+	}
+	if memInfo, err := mem.VirtualMemory(); err == nil {
+		stats["Memory Usage Bytes"] = memInfo.Used
+	}
+	// perCPU is being passed as false, so the cpu utilization is aggregated over all cores
+	if cpuPercent, err := cpu.Percent(0, false); err == nil && len(cpuPercent) > 0 {
+		stats["CPU Utilization"] = math.Round(cpuPercent[0]*100) / 10000
+	}
+	if err := FileLogger(stats, "stats", ".json"); err != nil {
+		Fatalf("failed to write stats in file: %s", err)
+	}
+	if s3.IsS3Job() {
+		statsPath := filepath.Join(viper.GetString(constants.ConfigFolder), "stats.json")
+		if err := s3.UploadFileToS3(ctx, statsPath, s3.JobBucket, path.Join(s3.JobPrefix, "stats.json")); err != nil {
+			Debugf("failed to upload stats.json: %s", err)
+		}
+	}
+}
+
+// StatsLogger writes the sync stats to stats.json every 2 seconds until ctx is done.
+// The returned function writes them once more. Call it when the sync returns, so the file also has
+// the counts that came after the last tick, and exists for a sync shorter than one tick.
+func StatsLogger(ctx context.Context, statsFunc func() (int64, int64, int64, int64)) func() {
 	startTime := time.Now()
+	// one write at a time: the final write must not overlap a tick's write of the same file
+	var writeMu sync.Mutex
+	flush := func() {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		writeStats(ctx, startTime, statsFunc)
+	}
+
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
@@ -151,41 +198,12 @@ func StatsLogger(ctx context.Context, statsFunc func() (int64, int64, int64, int
 				Info("Monitoring stopped")
 				return
 			case <-ticker.C:
-				runningThreads, recordsToSync, syncedRecords, bytesRead := statsFunc()
-				speed := float64(syncedRecords) / time.Since(startTime).Seconds()
-				timeElapsed := time.Since(startTime).Seconds()
-				remainingRecords := recordsToSync - syncedRecords
-				estimatedSeconds := "Not Determined"
-				if speed > 0 && remainingRecords >= 0 {
-					estimatedSeconds = fmt.Sprintf("%.2f s", float64(remainingRecords)/speed)
-				}
-				stats := map[string]interface{}{
-					"Writer Threads":           runningThreads,
-					"Synced Records":           syncedRecords,
-					"Bytes Read":               bytesRead,
-					"Speed":                    fmt.Sprintf("%.2f rps", speed),
-					"Seconds Elapsed":          fmt.Sprintf("%.2f", timeElapsed),
-					"Estimated Remaining Time": estimatedSeconds,
-				}
-				if memInfo, err := mem.VirtualMemory(); err == nil {
-					stats["Memory Usage Bytes"] = memInfo.Used
-				}
-				// perCPU is being passed as false, so the cpu utilization is aggregated over all cores
-				if cpuPercent, err := cpu.Percent(0, false); err == nil && len(cpuPercent) > 0 {
-					stats["CPU Utilization"] = math.Round(cpuPercent[0]*100) / 10000
-				}
-				if err := FileLogger(stats, "stats", ".json"); err != nil {
-					Fatalf("failed to write stats in file: %s", err)
-				}
-				if s3.IsS3Job() {
-					statsPath := filepath.Join(viper.GetString(constants.ConfigFolder), "stats.json")
-					if err := s3.UploadFileToS3(ctx, statsPath, s3.JobBucket, path.Join(s3.JobPrefix, "stats.json")); err != nil {
-						Debugf("failed to upload stats.json: %s", err)
-					}
-				}
+				flush()
 			}
 		}
 	}()
+
+	return flush
 }
 
 func Init(s3Mode bool) {

@@ -174,6 +174,17 @@ func DeleteParquetTable(t *testing.T, parquetDB, tableName string) error {
 	return nil
 }
 
+// DeleteParquetTables runs DeleteParquetTable on each named table and stops at the first error.
+func DeleteParquetTables(t *testing.T, parquetDB string, tableNames []string) error {
+	t.Helper()
+	for _, tableName := range tableNames {
+		if err := DeleteParquetTable(t, parquetDB, tableName); err != nil {
+			return fmt.Errorf("failed to reset parquet table %s: %w", tableName, err)
+		}
+	}
+	return nil
+}
+
 // ParquetTableObjects lists every object under a table's folder in MinIO, recursively: the data
 // files in the table folder and its partition folders, metadata.json and any _olake_2pc staging.
 // Keys are returned relative to the table folder.

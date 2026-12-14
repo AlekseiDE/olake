@@ -2,6 +2,7 @@ package binlog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"testing"
@@ -223,6 +224,181 @@ func TestConnection_HandleStreamError(t *testing.T) {
 	}
 }
 
+func TestGetCurrentBinlogPosition(t *testing.T) {
+	testCases := []struct {
+		name    string
+		version string
+		// query is the status statement the version calls for.
+		query    string
+		status   *sqlmock.Rows
+		queryErr error
+		want     mysql.Position
+		wantErr  string
+		// wantCode is the precondition code on the error, "" when it is unclassified.
+		wantCode string
+	}{
+		{
+			name:    "mysql 8.0 reads SHOW MASTER STATUS",
+			version: "8.0.36",
+			query:   jdbc.MySQLMasterStatusQuery(),
+			status:  sqlmock.NewRows(binlogStatusColumns).AddRow("binlog.000003", 157, "", "", testSID+":1-5"),
+			want:    mysql.Position{Name: "binlog.000003", Pos: 157},
+		},
+		{
+			name:    "mysql 8.4 reads SHOW BINARY LOG STATUS",
+			version: "8.4.2",
+			query:   jdbc.MySQLMasterStatusQueryNew(),
+			status:  sqlmock.NewRows(binlogStatusColumns).AddRow("binlog.000004", 4, "", "", ""),
+			want:    mysql.Position{Name: "binlog.000004", Pos: 4},
+		},
+		{
+			name:    "mysql 9 keeps the 8.4 status query",
+			version: "9.1.0",
+			query:   jdbc.MySQLMasterStatusQueryNew(),
+			status:  sqlmock.NewRows(binlogStatusColumns).AddRow("binlog.000005", 900, "", "", ""),
+			want:    mysql.Position{Name: "binlog.000005", Pos: 900},
+		},
+		{
+			name:    "mariadb 11 keeps SHOW MASTER STATUS and its four columns",
+			version: "11.4.2-MariaDB",
+			query:   jdbc.MySQLMasterStatusQuery(),
+			status:  sqlmock.NewRows(binlogStatusColumns[:4]).AddRow("mariadb-bin.000002", 342, "", ""),
+			want:    mysql.Position{Name: "mariadb-bin.000002", Pos: 342},
+		},
+		{
+			name:     "an empty status means binary logging is off",
+			version:  "8.0.36",
+			query:    jdbc.MySQLMasterStatusQuery(),
+			status:   sqlmock.NewRows(binlogStatusColumns),
+			wantErr:  ErrNoBinlogPosition.Error(),
+			wantCode: "mysql.binlog_disabled",
+		},
+		{
+			name:    "a failed row read is not binary logging off",
+			version: "8.0.36",
+			query:   jdbc.MySQLMasterStatusQuery(),
+			status:  sqlmock.NewRows(binlogStatusColumns).AddRow("binlog.000003", 157, "", "", "").RowError(0, errors.New("connection reset")),
+			wantErr: "failed to read master status: connection reset",
+		},
+		{
+			name:    "a mysql status without the GTID column fails to scan",
+			version: "8.0.36",
+			query:   jdbc.MySQLMasterStatusQuery(),
+			status:  sqlmock.NewRows(binlogStatusColumns[:4]).AddRow("binlog.000003", 157, "", ""),
+			wantErr: "failed to scan MySQL binlog position",
+		},
+		{
+			name:     "a failed status query is returned",
+			version:  "8.4.2",
+			query:    jdbc.MySQLMasterStatusQueryNew(),
+			queryErr: errors.New("access denied"),
+			wantErr:  "failed to get master status: access denied",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, mock := newMockDB(t)
+			mock.ExpectQuery("SELECT @@version").WillReturnRows(sqlmock.NewRows([]string{"@@version"}).AddRow(tc.version))
+			status := mock.ExpectQuery(tc.query)
+			if tc.queryErr != nil {
+				status.WillReturnError(tc.queryErr)
+			} else {
+				status.WillReturnRows(tc.status)
+			}
+
+			got, err := GetCurrentBinlogPosition(context.Background(), client)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantCode, errs.From(err).Code)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestGetCurrentBinlogState(t *testing.T) {
+	gtid := testSID + ":1-5"
+	testCases := []struct {
+		name    string
+		version string
+		// gtidMode answers MySQL's identity read; MariaDB is never asked it.
+		gtidMode string
+		query    string
+		status   *sqlmock.Rows
+		queryErr error
+		want     Binlog
+		wantErr  string
+		wantCode string
+	}{
+		{
+			name:     "mysql 8.4 with GTIDs on keeps the executed set",
+			version:  "8.4.2",
+			gtidMode: "ON",
+			query:    jdbc.MySQLMasterStatusQueryNew(),
+			status:   sqlmock.NewRows(binlogStatusColumns).AddRow("binlog.000003", 157, "", "", gtid),
+			want:     Binlog{Position: mysql.Position{Name: "binlog.000003", Pos: 157}, ServerUUID: "server-a", GTIDSet: &gtid},
+		},
+		{
+			name:     "mysql 8.0 with GTIDs off drops the executed set",
+			version:  "8.0.36",
+			gtidMode: "OFF",
+			query:    jdbc.MySQLMasterStatusQuery(),
+			status:   sqlmock.NewRows(binlogStatusColumns).AddRow("binlog.000003", 157, "", "", ""),
+			want:     Binlog{Position: mysql.Position{Name: "binlog.000003", Pos: 157}, ServerUUID: "server-a"},
+		},
+		{
+			name:    "mariadb reports no server identity",
+			version: "10.11.9-MariaDB",
+			query:   jdbc.MySQLMasterStatusQuery(),
+			status:  sqlmock.NewRows(binlogStatusColumns[:4]).AddRow("mariadb-bin.000002", 342, "", ""),
+			want:    Binlog{Position: mysql.Position{Name: "mariadb-bin.000002", Pos: 342}},
+		},
+		{
+			name:     "an empty status means binary logging is off",
+			version:  "8.4.2",
+			gtidMode: "ON",
+			query:    jdbc.MySQLMasterStatusQueryNew(),
+			status:   sqlmock.NewRows(binlogStatusColumns),
+			wantErr:  ErrNoBinlogPosition.Error(),
+			wantCode: "mysql.binlog_disabled",
+		},
+		{
+			name:     "a failed status query is returned",
+			version:  "8.0.36",
+			gtidMode: "ON",
+			query:    jdbc.MySQLMasterStatusQuery(),
+			queryErr: errors.New("access denied"),
+			wantErr:  "failed to get master status: access denied",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, mock := newMockDB(t)
+			mock.ExpectQuery("SELECT @@version").WillReturnRows(sqlmock.NewRows([]string{"@@version"}).AddRow(tc.version))
+			if tc.gtidMode != "" {
+				mock.ExpectQuery(jdbc.MySQLGTIDModeQuery()).WillReturnRows(sqlmock.NewRows([]string{"@@server_uuid", "@@gtid_mode"}).AddRow("server-a", tc.gtidMode))
+			}
+			status := mock.ExpectQuery(tc.query)
+			if tc.queryErr != nil {
+				status.WillReturnError(tc.queryErr)
+			} else {
+				status.WillReturnRows(tc.status)
+			}
+
+			got, err := GetCurrentBinlogState(context.Background(), client)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantCode, errs.From(err).Code)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 type replicationQueryHandler struct {
 	server.EmptyHandler
 	query  string
@@ -266,4 +442,19 @@ func testReplicationServer(t *testing.T, query string, values ...string) string 
 		require.NoError(t, <-done)
 	})
 	return listener.Addr().String()
+}
+
+// binlogStatusColumns are the columns of SHOW MASTER STATUS on MySQL; MariaDB has the first four.
+var binlogStatusColumns = []string{"File", "Position", "Binlog_Do_DB", "Binlog_Ignore_DB", "Executed_Gtid_Set"}
+
+// newMockDB returns a client whose queries must match the jdbc strings exactly and all be made by the test's end.
+func newMockDB(t *testing.T) (*sqlx.DB, sqlmock.Sqlmock) {
+	t.Helper()
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, mock.ExpectationsWereMet())
+		_ = db.Close()
+	})
+	return sqlx.NewDb(db, "sqlmock"), mock
 }

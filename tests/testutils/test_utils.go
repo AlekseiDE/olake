@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,8 +25,31 @@ const (
 )
 
 // ExecuteQueryFn drives the driver's source: the suites call it with an operation name, and the
-// driver's own implementation knows what that means for its source.
+// driver's own implementation knows what that means for its source. A source-wide operation (such
+// as "drop-all") runs once; a table operation (such as "create" or "add") runs on every table in
+// cfg.Tables, in key order (see TableKeys), named with cfg.TableName(tableKey). A driver that needs
+// more of a table (MySQL's PrimaryKey) reads cfg.Tables[tableKey].
 type ExecuteQueryFn func(ctx context.Context, t *testing.T, cfg *TestConfig, operation string)
+
+// TableSpec is one source table of a suite: its key, the data a verify expects of it, and its
+// stream settings. The suites hold them in TestConfig.Tables, keyed by table key.
+type TableSpec struct {
+	// Key is the table's part of its name (see TestConfig.TableName): lowercase letters, digits
+	// and underscores. The integration handler's tables() fills it from the key of the Tables map
+	// on every spec it returns; the entry stored in Tables keeps the zero value. Do not set it.
+	//
+	// Shared harness code never names a table by key: it runs on every table in Tables. Driver tests
+	// that mean their default table use their <driver>DefaultTableKey constant.
+	Key                              string
+	ExpectedData                     map[string]interface{}
+	ExpectedUpdatedData              map[string]interface{}
+	ExpectedCDCUpdatedData           map[string]interface{} // expected row after the CDC update when CDC leaves columns out; nil means use ExpectedUpdatedData
+	DestinationDataTypeSchema        map[string]string
+	UpdatedDestinationDataTypeSchema map[string]string
+	// StreamSettings are this table's stream settings: what the catalog selects the table with, the
+	// cursor its incremental syncs read, and what the verify expects of it. An empty field means "none".
+	StreamSettings
+}
 
 // TestConfig holds the configuration for a single test suite run per driver
 type TestConfig struct {
@@ -39,6 +63,9 @@ type TestConfig struct {
 	// ImagePlatform overrides the platform the driver image runs under, for images that exist
 	// only for amd64 and run emulated elsewhere.
 	ImagePlatform string
+
+	// ContainerEnv holds KEY=VALUE pairs set in every olake container this config runs.
+	ContainerEnv []string
 
 	// DriverVersion identifies the driver revision to run the test against.
 	// It can be a released version or a commit ID. Defaults to the local codebase.
@@ -76,13 +103,13 @@ type TestConfig struct {
 
 	// Driver shape: the same for every suite this driver runs, so it is declared once here
 	// rather than per test.
-	Namespace       string
-	ExecuteQuery    ExecuteQueryFn `json:"-"`
-	CursorField     string
-	PartitionRegex  string
-	FilterConfig    string
-	ColumnToExclude string
-	PrimaryKey      string
+	Namespace    string
+	ExecuteQuery ExecuteQueryFn `json:"-"`
+	// Tables are the tables the suite drives, keyed by table key. A table operation of ExecuteQuery runs
+	// on all of them, in key order. Every suite
+	// sets them: integration.NewHandler, the compatibility suite for each side, and the driver tests for
+	// memory, performance and their own suites.
+	Tables map[string]*TableSpec `json:"-"`
 }
 
 type TestConfigOption func(*TestConfig)
@@ -210,6 +237,17 @@ func (c *TestConfig) addTimingLogsMiddleware() {
 	}
 }
 
+// TableKeys are the keys of the config's tables in key order: the tables a table operation of
+// ExecuteQuery runs on. It fails the test when the config has no tables, so a table operation can
+// never quietly run on none; every suite gives its config at least its default table.
+func (c *TestConfig) TableKeys(t *testing.T) []string {
+	t.Helper()
+	if len(c.Tables) == 0 {
+		t.Fatalf("the %s config has no tables: set cfg.Tables (at least the default table) before a table operation", c.Driver)
+	}
+	return slices.Sorted(maps.Keys(c.Tables))
+}
+
 // SetExecuteQuery replaces the config's query function, timed like the one NewTestConfig was
 // given, for a suite that can only build its function once the config exists.
 func (c *TestConfig) SetExecuteQuery(executeQuery ExecuteQueryFn) {
@@ -229,15 +267,34 @@ func (c *TestConfig) withSuite(base string) string {
 
 // TestTableName is the source table a suite drives. The suite suffix is what keeps concurrent
 // suites off each other's table -- without it they race the same DROP/CREATE.
-func (c *TestConfig) GetTableName() string {
-	return Combine("test_table_olake", c.Suite)
+func (c *TestConfig) TableName(tableKey string) string {
+	return Combine("test_table_olake", tableKey, c.Suite)
 }
 
-// PartitionColumns are the source columns the suite's partition regex names: the first token of
+// CatalogTables returns a CatalogTable for every table in Tables, in key order, holding only its key:
+// rendered with them, the catalog takes the template's defaults.
+func (c *TestConfig) CatalogTables() []CatalogTable {
+	tables := make([]CatalogTable, 0, len(c.Tables))
+	for _, key := range slices.Sorted(maps.Keys(c.Tables)) {
+		tables = append(tables, CatalogTable{Key: key})
+	}
+	return tables
+}
+
+// TableNames returns the source table name of every table in Tables, in key order.
+func (c *TestConfig) TableNames() []string {
+	names := make([]string, 0, len(c.Tables))
+	for _, key := range slices.Sorted(maps.Keys(c.Tables)) {
+		names = append(names, c.TableName(key))
+	}
+	return names
+}
+
+// PartitionColumns are the source columns the stream's partition regex names: the first token of
 // each "{column,transform}" group.
-func (c *TestConfig) PartitionColumns() []string {
+func (s StreamSettings) PartitionColumns() []string {
 	var columns []string
-	for _, group := range partitionGroup.FindAllStringSubmatch(c.PartitionRegex, -1) {
+	for _, group := range partitionGroup.FindAllStringSubmatch(s.PartitionRegex, -1) {
 		column, _, _ := strings.Cut(group[1], ",")
 		if column = strings.TrimSpace(column); column != "" {
 			columns = append(columns, column)
@@ -304,7 +361,8 @@ func (c *TestConfig) setupWorkingDir(t *testing.T) (err error) {
 }
 
 // isolateSuiteConfigs derives every config the driver container reads from its committed base, so the base
-// files stay untouched, and retargets the copies at the names this suite owns.
+// files stay untouched, and retargets the copies at the names this suite owns. The catalog is not one of
+// them: it needs the suite's tables, so integration.NewHandler renders it once they are known.
 func (c *TestConfig) isolateSuiteConfigs() error {
 	enableArrowWrites := func(destinationConf map[string]interface{}) error {
 		writer, ok := destinationConf["writer"].(map[string]interface{})
@@ -325,9 +383,6 @@ func (c *TestConfig) isolateSuiteConfigs() error {
 		return fmt.Errorf("failed to isolate the source config of driver %q for suite %q: %s", c.Driver, c.Suite, err)
 	}
 
-	if _, err := c.RenderCatalog(""); err != nil {
-		return fmt.Errorf("failed to retarget the catalog of driver %q at suite %q table %s: %s", c.Driver, c.Suite, c.GetTableName(), err)
-	}
 	return nil
 }
 
@@ -346,38 +401,105 @@ func (c *TestConfig) getOrRenderConfig(template, configPath string) error {
 
 // RenderConfig expands the placeholders of the committed template and writes the result to outputFile
 func (c *TestConfig) RenderConfig(template, outputFile string) error {
-	raw, err := os.ReadFile(c.GetFilePath(template))
+	// No table: a config template names no table, so ${table} has nothing to render.
+	expanded, err := c.renderTemplate(template, CatalogTable{})
 	if err != nil {
-		return fmt.Errorf("failed to read %s: %s", template, err)
-	}
-	expanded, err := c.expandPlaceholders(raw)
-	if err != nil {
-		return fmt.Errorf("failed to expand %s: %s", template, err)
+		return err
 	}
 	return WriteHostFile(c.GetFilePath(outputFile), expanded)
 }
 
-// placeholder matches the ${name} form alone: the source configs carry credentials, and a secret
-// holding a bare $ has to survive rendering untouched.
-var placeholder = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+// CatalogTable is one table a catalog template is rendered for: its key and the values its
+// placeholders take. A value left empty renders the default the template gives its placeholder.
+type CatalogTable struct {
+	Key            string   // ${table}, ${TABLE}
+	Namespace      string   // ${namespace}
+	PartitionRegex string   // ${partition_regex}
+	SyncMode       string   // ${sync_mode}
+	CursorField    string   // ${cursor_field}
+	FilterConfig   string   // ${filter_config}: the filter as a JSON object, in text
+	Normalization  *bool    // ${normalization}; nil renders the template's default
+	UpdateType     string   // ${update_type}
+	AppendMode     *bool    // ${append_mode}; nil renders the template's default
+	DedupKeys      []string // ${dedup_keys}
+	PrimaryKey     []string // ${primary_key}
+}
 
-// expandPlaceholders substitutes the ${suite} a committed config spells its per-suite names with --
-// ${SUITE} for the drivers whose identifiers are uppercase -- so the file reads as what it renders.
-func (c *TestConfig) expandPlaceholders(raw []byte) ([]byte, error) {
+// boolText spells an optional bool the way a placeholder renders it; nil is unset.
+func boolText(value *bool) string {
+	if value == nil {
+		return ""
+	}
+	return strconv.FormatBool(*value)
+}
+
+// renderTemplate expands the placeholders of the committed template for table.
+func (c *TestConfig) renderTemplate(template string, table CatalogTable) ([]byte, error) {
+	raw, err := os.ReadFile(c.GetFilePath(template))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s: %s", template, err)
+	}
+	expanded, err := c.expandPlaceholders(raw, table)
+	if err != nil {
+		return nil, fmt.Errorf("failed to expand %s: %s", template, err)
+	}
+	return expanded, nil
+}
+
+// placeholder matches the ${name} and ${name:-default} forms alone: the source configs carry
+// credentials, and a secret holding a bare $ has to survive rendering untouched.
+var placeholder = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(:-([^}]*))?\}`)
+
+// expandPlaceholders substitutes the placeholders a committed config is spelled with, so the file
+// reads as what it renders:
+//   - ${suite} and ${table} are the suite and the table key; ${SUITE} and ${TABLE} spell them in
+//     upper case, for the drivers whose identifiers are uppercase.
+//   - ${namespace}, ${partition_regex}, ${sync_mode}, ${cursor_field}, ${filter_config},
+//     ${normalization}, ${update_type}, ${append_mode}, ${dedup_keys} and ${primary_key} are a
+//     table's namespace and settings (see CatalogTable).
+//     A test that sets one gets its value; otherwise ${name:-default} renders the default written in
+//     the template, and ${name} renders empty. They sit inside JSON strings, so a value is escaped
+//     for one.
+func (c *TestConfig) expandPlaceholders(raw []byte, table CatalogTable) ([]byte, error) {
+	settings := map[string]string{
+		"namespace":       table.Namespace,
+		"partition_regex": table.PartitionRegex,
+		"sync_mode":       table.SyncMode,
+		"cursor_field":    table.CursorField,
+		"filter_config":   table.FilterConfig,
+		"normalization":   boolText(table.Normalization),
+		"update_type":     table.UpdateType,
+		"append_mode":     boolText(table.AppendMode),
+		"dedup_keys":      strings.Join(table.DedupKeys, ","),
+		"primary_key":     strings.Join(table.PrimaryKey, ","),
+	}
 	var unknown []string
 	expanded := placeholder.ReplaceAllFunc(raw, func(match []byte) []byte {
-		switch name := string(placeholder.FindSubmatch(match)[1]); name {
+		groups := placeholder.FindSubmatch(match)
+		switch name := string(groups[1]); name {
 		case "suite":
 			return []byte(c.Suite)
 		case "SUITE":
 			return []byte(strings.ToUpper(c.Suite))
+		case "table":
+			return []byte(table.Key)
+		case "TABLE":
+			return []byte(strings.ToUpper(table.Key))
 		default:
-			unknown = append(unknown, name)
-			return match
+			value, known := settings[name]
+			if !known {
+				unknown = append(unknown, name)
+				return match
+			}
+			if value == "" {
+				return groups[3] // the template's default, already written as JSON string text
+			}
+			quoted, _ := json.Marshal(value)
+			return quoted[1 : len(quoted)-1]
 		}
 	})
 	if len(unknown) > 0 {
-		return nil, fmt.Errorf("undefined placeholder(s) %s: a config can only carry ${suite} and ${SUITE}", strings.Join(unknown, ", "))
+		return nil, fmt.Errorf("undefined placeholder(s) %s: a config can only carry ${suite}, ${SUITE}, ${table}, ${TABLE} and the settings of a CatalogTable", strings.Join(unknown, ", "))
 	}
 	return expanded, nil
 }
@@ -424,7 +546,15 @@ func writeJSONDoc(path string, doc map[string]interface{}) error {
 // can replace a root-owned file a previous run left behind, but cannot truncate it.
 func WriteHostFile(path string, data []byte) error {
 	_ = os.Remove(path)
-	return os.WriteFile(path, data, 0600)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // NormalizeStreamName uppercases the stream name for drivers whose catalogs store
@@ -459,29 +589,43 @@ func (c *TestConfig) IsolateDestinationDB() error {
 	})
 }
 
+// StreamSettings are the settings of one stream: its partition regex, its filter config, the columns
+// left out of it, and the cursor its incremental syncs read. Empty fields mean none.
+type StreamSettings struct {
+	PartitionRegex  string
+	FilterConfig    string
+	ExcludedColumns []string
+	// CursorField is the cursor_field an incremental sync of the stream sets, "primary:fallback"
+	// when it has a fallback. UpdateSelectedStreams does not write it: the incremental cases do.
+	CursorField string
+	// PrimaryKey is the column the stream is keyed on, when the suite needs another than the
+	// driver's default. The catalog render writes it, and ExecuteQuery reads it from
+	// cfg.Tables[tableKey], for a driver that creates its source table with it (MySQL).
+	PrimaryKey string
+}
+
+// StreamSelection is one table's entry for UpdateSelectedStreams: the stream to keep selected, with the
+// settings that apply to that stream alone.
+type StreamSelection struct {
+	Name string
+	StreamSettings
+}
+
 // UpdateSelectedStreams rewrites selected_streams so only the given streams stay selected, with
-// normalization enabled and the partition regex, filter config and excluded columns applied.
-func UpdateSelectedStreams(config *TestConfig, namespace, partitionRegex, filterConfig string, streams []string, excludedColumns []string) error {
-	if len(streams) == 0 {
+// normalization enabled and each stream's own partition regex, filter config and excluded columns
+// applied. It must be one edit for all streams: it replaces the namespace's selection, so a second
+// call for another stream would drop the first. A stream missing from selected_streams is an error.
+func UpdateSelectedStreams(config *TestConfig, namespace string, selections []StreamSelection) error {
+	if len(selections) == 0 {
 		return nil
 	}
-	selectedNames := make(map[string]bool, len(streams))
-	for _, s := range streams {
-		selectedNames[NormalizeStreamName(config.Driver, s)] = true
+	selectionByStream := make(map[string]StreamSelection, len(selections))
+	for _, selection := range selections {
+		selectionByStream[NormalizeStreamName(config.Driver, selection.Name)] = selection
 	}
-
-	var filter interface{} = map[string]interface{}{}
-	if filterConfig != "" {
-		if err := json.Unmarshal([]byte(filterConfig), &filter); err != nil {
-			return fmt.Errorf("failed to parse filter config: %s", err)
-		}
-	}
-
-	excluded := make(map[string]bool, len(excludedColumns))
-	for _, column := range excludedColumns {
-		if column != "" {
-			excluded[column] = true
-		}
+	notFound := make(map[string]bool, len(selectionByStream))
+	for name := range selectionByStream {
+		notFound[name] = true
 	}
 
 	return config.Catalog().Edit(func(doc map[string]interface{}) error {
@@ -490,21 +634,37 @@ func UpdateSelectedStreams(config *TestConfig, namespace, partitionRegex, filter
 		kept := make([]interface{}, 0, len(nsStreams))
 		for _, raw := range nsStreams {
 			stream, ok := raw.(map[string]interface{})
-			if !ok || !selectedNames[fmt.Sprint(stream["stream_name"])] {
+			if !ok {
 				continue
 			}
 			streamName := fmt.Sprint(stream["stream_name"])
-			delete(selectedNames, streamName)
+			selection, wanted := selectionByStream[streamName]
+			if !wanted {
+				continue
+			}
+			var filter interface{} = map[string]interface{}{}
+			if selection.FilterConfig != "" {
+				if err := json.Unmarshal([]byte(selection.FilterConfig), &filter); err != nil {
+					return fmt.Errorf("failed to parse filter config of stream %s: %s", selection.Name, err)
+				}
+			}
+			delete(notFound, streamName)
 			stream["normalization"] = true
-			stream["partition_regex"] = partitionRegex
+			stream["partition_regex"] = selection.PartitionRegex
 			stream["filter_config"] = filter
+			excluded := make(map[string]bool, len(selection.ExcludedColumns))
+			for _, column := range selection.ExcludedColumns {
+				if column != "" {
+					excluded[column] = true
+				}
+			}
 			if len(excluded) > 0 {
 				excludeColumns(doc, namespace, streamName, stream, excluded)
 			}
 			kept = append(kept, stream)
 		}
-		if len(selectedNames) > 0 {
-			return fmt.Errorf("streams %v not found in namespace %q", slices.Sorted(maps.Keys(selectedNames)), namespace)
+		if len(notFound) > 0 {
+			return fmt.Errorf("streams %v not found in namespace %q", slices.Sorted(maps.Keys(notFound)), namespace)
 		}
 		doc["selected_streams"] = map[string]interface{}{namespace: kept}
 		return nil

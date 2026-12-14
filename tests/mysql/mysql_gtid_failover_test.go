@@ -29,7 +29,6 @@ func TestMySQLGTIDFailover(t *testing.T) {
 
 func testGTIDPromotion(t *testing.T) {
 	f := newGTIDFailoverTest(t)
-	insert := fmt.Sprintf("INSERT INTO %s (id) VALUES ", f.table)
 	require.NoError(t, f.sync(t, false))
 	initial := f.checkpoint(t)
 	require.True(t, initial.GTIDSet == nil)
@@ -38,7 +37,8 @@ func testGTIDPromotion(t *testing.T) {
 	// Drain file-mode CDC into a fresh file whose transactions all have GTIDs.
 	f.setGTIDMode(t, "OFF_PERMISSIVE")
 	f.setGTIDMode(t, "ON_PERMISSIVE")
-	f.exec(t, f.primary, "FLUSH BINARY LOGS", insert+"(2)")
+	f.exec(t, f.primary, "FLUSH BINARY LOGS")
+	f.exec(t, f.primary, f.inserts(2)...)
 	require.NoError(t, f.sync(t, true))
 	file := f.checkpoint(t)
 	require.True(t, file.GTIDSet == nil)
@@ -47,12 +47,12 @@ func testGTIDPromotion(t *testing.T) {
 
 	f.setGTIDMode(t, "ON")
 	f.exec(t, f.replica, "STOP REPLICA", "CHANGE REPLICATION SOURCE TO SOURCE_AUTO_POSITION=1", "START REPLICA")
-	f.exec(t, f.primary, insert+"(3)")
+	f.exec(t, f.primary, f.inserts(3)...)
 	require.NoError(t, f.sync(t, true))
 	f.assertGTIDCheckpoint(t, f.primary)
 	f.assertIDs(t, 1, 2, 3)
 
-	f.exec(t, f.primary, insert+"(4)")
+	f.exec(t, f.primary, f.inserts(4)...)
 	require.NoError(t, f.sync(t, true))
 	primary := f.assertGTIDCheckpoint(t, f.primary)
 	f.assertIDs(t, 1, 2, 3, 4)
@@ -60,10 +60,13 @@ func testGTIDPromotion(t *testing.T) {
 	var timedOut int
 	require.NoError(t, f.replica.GetContext(t.Context(), &timedOut, "SELECT WAIT_FOR_EXECUTED_GTID_SET(?, 30)", *primary.GTIDSet))
 	require.Equal(t, 0, timedOut, "replica did not catch up before promotion")
-	var replicaIDs []int
-	require.NoError(t, f.replica.SelectContext(t.Context(), &replicaIDs, "SELECT id FROM "+f.table+" ORDER BY id"))
-	require.Equal(t, []int{1, 2, 3, 4}, replicaIDs, "promotion must preserve pre-GTID data too")
-	f.exec(t, f.replica, "STOP REPLICA", "RESET REPLICA ALL", insert+"(5)")
+	for _, table := range f.tables {
+		var replicaIDs []int
+		require.NoError(t, f.replica.SelectContext(t.Context(), &replicaIDs, "SELECT id FROM "+table+" ORDER BY id"))
+		require.Equalf(t, []int{1, 2, 3, 4}, replicaIDs, "promotion must preserve pre-GTID data too, table %s", table)
+	}
+	f.exec(t, f.replica, "STOP REPLICA", "RESET REPLICA ALL")
+	f.exec(t, f.replica, f.inserts(5)...)
 	f.useSource(t, f.replica)
 	require.NoError(t, f.sync(t, true))
 	promoted := f.assertGTIDCheckpoint(t, f.replica)
@@ -77,10 +80,9 @@ func testGTIDPromotion(t *testing.T) {
 
 func testGTIDAnonymousTransactions(t *testing.T) {
 	f := newGTIDFailoverTest(t)
-	insert := fmt.Sprintf("INSERT INTO %s (id) VALUES ", f.table)
 	require.NoError(t, f.sync(t, false))
 	saved := f.checkpoint(t)
-	f.exec(t, f.primary, insert+"(2)")
+	f.exec(t, f.primary, f.inserts(2)...)
 	f.setGTIDMode(t, "OFF_PERMISSIVE")
 	f.setGTIDMode(t, "ON_PERMISSIVE")
 	f.setGTIDMode(t, "ON")
@@ -98,7 +100,9 @@ func testGTIDAnonymousTransactions(t *testing.T) {
 	conn, err := f.primary.Conn(t.Context())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
-	for _, query := range []string{"SET GTID_NEXT='ANONYMOUS'", insert + "(3)", "SET GTID_NEXT='AUTOMATIC'"} {
+	// GTID_NEXT='ANONYMOUS' stays set until it is changed, so it covers every table's insert
+	queries := append(append([]string{"SET GTID_NEXT='ANONYMOUS'"}, f.inserts(3)...), "SET GTID_NEXT='AUTOMATIC'")
+	for _, query := range queries {
 		_, err = conn.ExecContext(t.Context(), query)
 		require.NoError(t, err)
 	}
@@ -107,7 +111,8 @@ func testGTIDAnonymousTransactions(t *testing.T) {
 	require.True(t, f.checkpoint(t).GTIDSet == nil)
 
 	f.setGTIDMode(t, "ON")
-	f.exec(t, f.primary, "FLUSH BINARY LOGS", insert+"(4)")
+	f.exec(t, f.primary, "FLUSH BINARY LOGS")
+	f.exec(t, f.primary, f.inserts(4)...)
 	require.NoError(t, f.sync(t, true))
 	require.True(t, f.checkpoint(t).GTIDSet == nil, "finish this run by file position")
 	f.assertIDs(t, 1, 2, 3, 4)
@@ -131,13 +136,24 @@ type gtidFailoverTest struct {
 	cfg              *testutils.TestConfig
 	primary, replica *sqlx.DB
 	ports            map[*sqlx.DB]int
-	table            string
+	tables           []string
+}
+
+// inserts returns one INSERT of id into every table of the test.
+func (f *gtidFailoverTest) inserts(id int) []string {
+	queries := make([]string, 0, len(f.tables))
+	for _, table := range f.tables {
+		queries = append(queries, fmt.Sprintf("INSERT INTO %s (id) VALUES (%d)", table, id))
+	}
+	return queries
 }
 
 func newGTIDFailoverTest(t *testing.T) *gtidFailoverTest {
 	t.Helper()
 	cfg := mysqlTestConfig(t)
-	f := &gtidFailoverTest{cfg: cfg, table: cfg.GetTableName(), ports: make(map[*sqlx.DB]int)}
+	// the default table, so the config lists its tables like every other suite
+	cfg.Tables = map[string]*testutils.TableSpec{mysqlDefaultTableKey: {}}
+	f := &gtidFailoverTest{cfg: cfg, tables: cfg.TableNames(), ports: make(map[*sqlx.DB]int)}
 	project := fmt.Sprintf("olake-%s-%d", cfg.Suite, os.Getpid())
 	compose := func(args ...string) string {
 		t.Helper()
@@ -167,7 +183,10 @@ func newGTIDFailoverTest(t *testing.T) *gtidFailoverTest {
 	pos := f.primaryPosition(t)
 	f.exec(t, f.replica, fmt.Sprintf("CHANGE REPLICATION SOURCE TO SOURCE_HOST='primary', SOURCE_USER='root', "+
 		"SOURCE_PASSWORD='root1234', SOURCE_LOG_FILE='%s', SOURCE_LOG_POS=%d, GET_SOURCE_PUBLIC_KEY=1", pos.Name, pos.Pos), "START REPLICA")
-	f.exec(t, f.primary, "CREATE TABLE "+f.table+" (id BIGINT PRIMARY KEY)", "INSERT INTO "+f.table+" VALUES (1)")
+	for _, table := range f.tables {
+		f.exec(t, f.primary, "CREATE TABLE "+table+" (id BIGINT PRIMARY KEY)")
+	}
+	f.exec(t, f.primary, f.inserts(1)...)
 	f.useSource(t, f.primary)
 	code, out, err := testutils.RunOlake(t.Context(), t, cfg, testutils.DiscoverArgs("--destination", testutils.ContainerPath("parquet_s3_destination.json"))...)
 	if err != nil || code != 0 {
@@ -175,16 +194,18 @@ func newGTIDFailoverTest(t *testing.T) *gtidFailoverTest {
 	}
 	cfg.DestinationDB = fmt.Sprintf("%s_%d", cfg.UniqueID(), os.Getpid())
 	require.NoError(t, cfg.Catalog().Edit(func(doc map[string]any) error {
-		selected := testutils.SelectedStreamEntry(doc, cfg.Namespace, f.table)
-		if selected == nil {
-			return fmt.Errorf("discover did not select %s.%s", cfg.Namespace, f.table)
+		for _, table := range f.tables {
+			selected := testutils.SelectedStreamEntry(doc, cfg.Namespace, table)
+			if selected == nil {
+				return fmt.Errorf("discover did not select %s.%s", cfg.Namespace, table)
+			}
+			selected["sync_mode"], selected["normalization"], selected["destination_database"] = "cdc", true, cfg.DestinationDB
 		}
-		selected["sync_mode"], selected["normalization"], selected["destination_database"] = "cdc", true, cfg.DestinationDB
 		return nil
 	}))
 	t.Cleanup(func() {
 		if !testutils.KeepTestData() {
-			require.NoError(t, testutils.DeleteParquetTable(t, cfg.DestinationDB, f.table))
+			require.NoError(t, testutils.DeleteParquetTables(t, cfg.DestinationDB, f.tables))
 		}
 	})
 	return f
@@ -259,11 +280,20 @@ func (f *gtidFailoverTest) assertGTIDCheckpoint(t *testing.T, db *sqlx.DB) failo
 	return checkpoint
 }
 
+// assertIDs checks that every table of the test holds exactly the ids want.
 func (f *gtidFailoverTest) assertIDs(t *testing.T, want ...int64) {
+	t.Helper()
+	for _, table := range f.tables {
+		f.assertTableIDs(t, table, want...)
+	}
+}
+
+// assertTableIDs checks one table for assertIDs.
+func (f *gtidFailoverTest) assertTableIDs(t *testing.T, table string, want ...int64) {
 	t.Helper()
 	client, err := testutils.NewMinIOClient()
 	require.NoError(t, err)
-	objects, err := testutils.ListParquetObjects(t.Context(), client, f.cfg.DestinationDB, f.table)
+	objects, err := testutils.ListParquetObjects(t.Context(), client, f.cfg.DestinationDB, table)
 	require.NoError(t, err)
 	var ids []int64
 	for _, object := range objects {
@@ -280,5 +310,5 @@ func (f *gtidFailoverTest) assertIDs(t *testing.T, want ...int64) {
 		}
 	}
 	slices.Sort(ids)
-	require.Equal(t, want, ids)
+	require.Equalf(t, want, ids, "ids in table %s", table)
 }

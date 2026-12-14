@@ -1,12 +1,22 @@
 package driver
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"math"
 	"reflect"
+	"regexp"
 	"testing"
 
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/datazip-inc/olake/constants"
+	"github.com/datazip-inc/olake/destination"
+	"github.com/datazip-inc/olake/pkg/jdbc"
 	"github.com/datazip-inc/olake/types"
+	"github.com/jmoiron/sqlx"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSplitEvenlyForInt(t *testing.T) {
@@ -236,6 +246,98 @@ func TestCondenseStrings(t *testing.T) {
 			if actual := condenseStrings(tc.candidates, tc.chunkCount); !reflect.DeepEqual(actual, tc.expected) {
 				t.Fatalf("expected %v, got %v", tc.expected, actual)
 			}
+		})
+	}
+}
+
+// chunkTestDestination is registered only by TestMySQLGetOrSplitChunks, for a pool to count rows on.
+const chunkTestDestination types.DestinationType = "mysql-chunk-test"
+
+// checkOnlyWriter passes the pool's destination check; chunking never writes.
+type checkOnlyWriter struct{ destination.Writer }
+
+func (checkOnlyWriter) Check(context.Context) error { return nil }
+
+func TestMySQLGetOrSplitChunks(t *testing.T) {
+	destination.RegisteredWriters[chunkTestDestination] = func(any) (destination.Writer, func(context.Context), error) {
+		return checkOnlyWriter{}, nil, nil
+	}
+	t.Cleanup(func() { delete(destination.RegisteredWriters, chunkTestDestination) })
+	pool, err := destination.NewWriterPool(context.Background(), &types.WriterConfig{Type: chunkTestDestination}, nil, 1)
+	require.NoError(t, err)
+
+	stream := types.NewStream("orders", "shop", nil).WithPrimaryKey("code").Wrap(0)
+	// Candidate boundaries and the chunk size are computed inside, so those queries match by their heads.
+	alignQuery := regexp.QuoteMeta("SELECT DISTINCT actual_pk COLLATE utf8mb4_bin AS val")
+	chunkEndQuery := regexp.QuoteMeta("SELECT CONCAT_WS(',', `code`) AS key_str")
+
+	testCases := []struct {
+		name string
+		// aligned answers the query that snaps candidate boundaries to existing keys.
+		aligned *sqlmock.Rows
+		// fallback expects the primary key walk GetOrSplitChunks falls back to when the even split fails.
+		fallback bool
+		want     []types.Chunk
+	}{
+		{
+			name:    "a string key splits on the boundaries mysql aligns",
+			aligned: sqlmock.NewRows([]string{"val"}).AddRow("aa").AddRow("am").AddRow("az"),
+			want: []types.Chunk{
+				{Min: nil, Max: "aa"},
+				{Min: "aa", Max: "am"},
+				{Min: "am", Max: "az"},
+				{Min: "az", Max: nil},
+			},
+		},
+		{
+			name:     "a boundary that fails to scan falls back to the primary key walk",
+			aligned:  sqlmock.NewRows([]string{"val"}).AddRow("aa").AddRow(nil),
+			fallback: true,
+			want: []types.Chunk{
+				{Min: nil, Max: "aa"},
+				{Min: "aa", Max: "am"},
+				{Min: "am", Max: nil},
+			},
+		},
+		{
+			name:     "a boundary read error falls back to the primary key walk",
+			aligned:  sqlmock.NewRows([]string{"val"}).AddRow("aa").AddRow("am").RowError(1, errors.New("connection reset")),
+			fallback: true,
+			want: []types.Chunk{
+				{Min: nil, Max: "aa"},
+				{Min: "aa", Max: "am"},
+				{Min: "am", Max: nil},
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				assert.NoError(t, mock.ExpectationsWereMet())
+				_ = db.Close()
+			})
+			m := &MySQL{client: sqlx.NewDb(db, "sqlmock"), typeMapping: mysqlTypeToDataTypes()}
+
+			// Three files' worth of data asks the even split for three boundaries.
+			mock.ExpectQuery(regexp.QuoteMeta(jdbc.MySQLTableStatsQuery())).WithArgs("orders").
+				WillReturnRows(sqlmock.NewRows([]string{"TABLE_ROWS", "avg_row_bytes", "DATA_LENGTH"}).AddRow(1000, []byte("100"), 3*constants.EffectiveParquetSize))
+			mock.ExpectQuery(regexp.QuoteMeta(jdbc.MinMaxQueryMySQL(stream, []string{"code"}))).
+				WillReturnRows(sqlmock.NewRows([]string{"min_value", "max_value"}).AddRow("aa", "az"))
+			mock.ExpectQuery(regexp.QuoteMeta(jdbc.MySQLColumnStatsQuery())).WithArgs("orders", "code").
+				WillReturnRows(sqlmock.NewRows([]string{"DATA_TYPE", "CHARACTER_MAXIMUM_LENGTH", "COLLATION_NAME"}).AddRow("varchar", 2, "utf8mb4_bin"))
+			mock.ExpectQuery(alignQuery).WillReturnRows(tc.aligned).RowsWillBeClosed()
+			if tc.fallback {
+				mock.ExpectBegin()
+				mock.ExpectQuery(chunkEndQuery).WithArgs("aa").WillReturnRows(sqlmock.NewRows([]string{"key_str"}).AddRow("am"))
+				mock.ExpectQuery(chunkEndQuery).WithArgs("am").WillReturnRows(sqlmock.NewRows([]string{"key_str"}))
+				mock.ExpectCommit()
+			}
+
+			chunks, err := m.GetOrSplitChunks(context.Background(), pool, stream)
+			require.NoError(t, err)
+			assertChunksEqual(t, chunks, tc.want)
 		})
 	}
 }

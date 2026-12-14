@@ -165,7 +165,7 @@ func (g *CxGroup) Ctx() context.Context {
 
 func (g *CxGroup) AddWithRetry(retryCount int, execute func(ctx context.Context) error) {
 	g.executor.Go(func() error {
-		return RetryOnBackoff(g.ctx, retryCount, constants.DefaultRetryTimeout, execute)
+		return RetryOnBackoff(g.ctx, retryCount, constants.RetryWait, execute)
 	})
 }
 

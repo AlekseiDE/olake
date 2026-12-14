@@ -64,18 +64,134 @@ func connectSource(ctx context.Context, t *testing.T, conf *testutils.TestConfig
 	return db
 }
 
+// ExecuteQuery runs operation on the source. A source-wide operation (the cases below) runs
+// once; any other operation is a table operation and runs on every table in conf.Tables, in key
+// order, through ExecuteTableQuery.
 func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig, operation string) {
 	t.Helper()
 
-	config := conf.SourceBaseConfig
+	db := connectSource(ctx, t, conf)
+	defer func() {
+		require.NoError(t, db.Close(), "failed to close postgres connection")
+	}()
+	replicationSlot := conf.SourceBaseConfig.Sub("update_method").String("replication_slot")
+	var query string
+
+	switch operation {
+	case "drop-all":
+		query = `
+			DO $$
+			DECLARE r record;
+			BEGIN
+				FOR r IN
+					SELECT n.nspname, c.relname, c.relkind
+					FROM pg_class c
+					JOIN pg_namespace n ON c.relnamespace = n.oid
+					WHERE c.relkind IN ('r', 'm', 't', 'f', 'p')
+					AND n.nspname NOT LIKE 'pg_%'
+					AND n.nspname != 'information_schema'
+				LOOP
+					EXECUTE format('DROP %s IF EXISTS %I.%I CASCADE',
+						CASE r.relkind
+							WHEN 'm' THEN 'MATERIALIZED VIEW'
+							WHEN 'f' THEN 'FOREIGN TABLE'
+							ELSE 'TABLE'
+						END, r.nspname, r.relname);
+				END LOOP;
+			END $$`
+
+	case "reset_cdc_config":
+		dropQuery := fmt.Sprintf(`SELECT pg_drop_replication_slot('%s')
+						WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = '%s');`, replicationSlot, replicationSlot)
+		_, err := db.ExecContext(ctx, dropQuery)
+		require.NoError(t, err, fmt.Sprintf("failed to execute %s operation", operation), err)
+
+		createQuery := fmt.Sprintf(`SELECT pg_create_logical_replication_slot('%s', 'pgoutput');`, replicationSlot)
+		_, err = db.ExecContext(ctx, createQuery)
+		require.NoError(t, err, fmt.Sprintf("failed to execute %s operation", operation), err)
+
+		_, err = db.ExecContext(ctx, fmt.Sprintf("DROP PUBLICATION IF EXISTS %s;", cdcPublicationName))
+		require.NoError(t, err, fmt.Sprintf("failed to drop publication %s", cdcPublicationName))
+
+		_, err = db.ExecContext(ctx, fmt.Sprintf("CREATE PUBLICATION %s FOR ALL TABLES;", cdcPublicationName))
+		require.NoError(t, err, fmt.Sprintf("failed to create publication %s", cdcPublicationName))
+		return
+
+	case "setup_cdc":
+		for _, cdcStream := range performanceCDCStreams {
+			_, err := db.ExecContext(ctx, fmt.Sprintf("TRUNCATE TABLE %s", cdcStream))
+			require.NoError(t, err, fmt.Sprintf("failed to execute %s operation", operation), err)
+		}
+		return
+
+	case "bulk_cdc_data_insert":
+		// insert records in batches
+		batchSize := 300_000
+		totalRows := 15_000_000
+		backfillStreams := performance.GetBackfillStreamsFromCDC(performanceCDCStreams)
+
+		err := testutils.Concurrent(ctx, performanceCDCStreams, len(performanceCDCStreams), func(ctx context.Context, cdcStream string, executionNumber int) error {
+			for offset := 0; offset < totalRows; offset += batchSize {
+				query := fmt.Sprintf(
+					`INSERT INTO %s
+					 SELECT * FROM %s
+					 ORDER BY id
+					 LIMIT %d OFFSET %d`,
+					cdcStream, backfillStreams[executionNumber], batchSize, offset,
+				)
+				if _, err := db.ExecContext(ctx, query); err != nil {
+					return fmt.Errorf("stream: %s, offset: %d, error: %s", cdcStream, offset, err)
+				}
+			}
+			return nil
+		})
+		require.NoError(t, err, fmt.Sprintf("failed to execute %s operation", operation), err)
+		return
+
+	case "create-slot":
+		_, _ = db.ExecContext(ctx, fmt.Sprintf(`SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '%s' AND NOT active`, replicationSlot))
+		query = fmt.Sprintf(`SELECT pg_create_logical_replication_slot('%s', 'pgoutput')`, replicationSlot)
+
+	case "release-wal":
+		// The postgres compose stack's olake_slot, which no test reads, keeps all WAL: move it to the end so the seeds' WAL
+		// is freed. A logical slot frees WAL only up to a point the previous advance found, so it is advanced twice,
+		// after a CHECKPOINT that writes such a point; the last CHECKPOINT removes the freed WAL.
+		query = `CHECKPOINT;
+			SELECT pg_replication_slot_advance(slot_name, pg_current_wal_lsn()) FROM pg_replication_slots
+			WHERE slot_name = 'olake_slot' AND NOT active;
+			CHECKPOINT;
+			SELECT pg_replication_slot_advance(slot_name, pg_current_wal_lsn()) FROM pg_replication_slots
+			WHERE slot_name = 'olake_slot' AND NOT active;
+			CHECKPOINT`
+
+	case "drop-slot":
+		// Asserted like every other op: the NOT-active guard makes "nothing to drop" a no-op,
+		// so an error here means the cleanup itself is broken.
+		query = fmt.Sprintf(`SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '%s' AND NOT active`, replicationSlot)
+
+	default:
+		for _, tableKey := range conf.TableKeys(t) {
+			ExecuteTableQuery(ctx, t, conf, tableKey, operation)
+		}
+		return
+	}
+
+	_, err := db.ExecContext(ctx, query)
+	require.NoError(t, err, "Failed to execute %s operation", operation)
+}
+
+// ExecuteTableQuery runs a table operation on the one table keyed by tableKey, named with
+// conf.TableName(tableKey).
+func ExecuteTableQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig, tableKey, operation string) {
+	t.Helper()
+
 	db := connectSource(ctx, t, conf)
 	defer func() {
 		require.NoError(t, db.Close(), "failed to close postgres connection")
 	}()
 
 	// integration test uses only one stream for testing
-	integrationTestTable := conf.GetTableName()
-	replicationSlot := config.Sub("update_method").String("replication_slot")
+	integrationTestTable := conf.TableName(tableKey)
 	var query string
 
 	switch operation {
@@ -183,91 +299,15 @@ func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig,
 	case "drop":
 		query = fmt.Sprintf("DROP TABLE IF EXISTS %s", integrationTestTable)
 
-	case "drop-all":
-		query = `
-			DO $$
-			DECLARE r record;
-			BEGIN
-				FOR r IN
-					SELECT n.nspname, c.relname, c.relkind
-					FROM pg_class c
-					JOIN pg_namespace n ON c.relnamespace = n.oid
-					WHERE c.relkind IN ('r', 'm', 't', 'f', 'p')
-					AND n.nspname NOT LIKE 'pg_%'
-					AND n.nspname != 'information_schema'
-				LOOP
-					EXECUTE format('DROP %s IF EXISTS %I.%I CASCADE',
-						CASE r.relkind
-							WHEN 'm' THEN 'MATERIALIZED VIEW'
-							WHEN 'f' THEN 'FOREIGN TABLE'
-							ELSE 'TABLE'
-						END, r.nspname, r.relname);
-				END LOOP;
-			END $$`
-
 	case "clean":
 		query = fmt.Sprintf("DELETE FROM %s", integrationTestTable)
 
 	case "add":
-		insertTestData(ctx, t, db, integrationTestTable)
+		insertTestData(ctx, t, db, integrationTestTable, "varchar_val")
 		return // Early return since we handle all inserts in the helper function
 
 	case "insert":
-		query = fmt.Sprintf(`
-			INSERT INTO %s (
-				col_cursor, col_cursor_decimal, col_bigint, col_bool, col_char, col_character,
-				col_character_varying, col_date, col_decimal,
-				col_double_precision, col_float4, col_int, col_int2,
-				col_integer, col_interval, col_json, col_jsonb,
-				col_name, col_numeric, col_real, col_text,
-				col_timestamp, col_timestamptz, col_uuid, col_varbit, col_xml,
-				col_point, col_polygon, col_circle, col_numeric_wide, col_numeric_rounded, col_numeric_tiny, col_numeric_rounded_wide,
-				col_int2_edge, col_int4_edge, col_int8_edge, col_float8_max, col_float8_tiny, col_float8_negzero, col_float4_max, col_numeric_38, col_text_empty, col_text_special, col_text_long, col_date_edge, col_ts_edge, col_tstz_offset, col_jsonb_nested, col_json_nullable, col_bool_null, col_null_to_val, col_val_to_null, col_null_stay, col_null_bigint, col_null_numeric, col_null_double, col_null_text, col_null_date, col_null_ts, col_null_uuid, col_val_to_null_text, col_val_to_null_ts, col_val_to_null_numeric, col_float_nan, col_float_inf, col_time, col_timetz, col_money, col_inet, col_cidr, col_macaddr, col_macaddr8, col_bit, col_box, col_line, col_lseg, col_path, col_tsvector, col_tsquery, col_tsrange, col_pg_lsn, col_enum, col_hstore,
-				excludedColumn
-			) VALUES (
-				6, 6, 123456789012345, TRUE, 'c', 'charac_val',
-				'varchar_val', '2023-01-01', 123.45,
-				123.456789, 123.45, 123, 123, 12345,
-				'1 hour', '{"key": "value"}', '{"key": "value"}',
-				'test_name', 123.45, 123.45, 'sample text',
-				'2023-01-01 12:00:00.573605', '2023-01-01 12:00:00.573605+00',
-				'123e4567-e89b-12d3-a456-426614174000', B'101010',
-				'<tag>value</tag>',
-				'(10.5,20.5)'::point,
-				'((0,0),(10,0),(10,10),(0,10),(0,0))'::polygon,
-				'<(5,5),3.5>'::circle, 12345678901234567890123456789012345678.12, 12345678, 0.00123, 1234567890123456789012345678901234567800000,
-				-32768, -2147483648, -9223372036854775808, '1.7976931348623157e308', '5e-324', '-0', '3.4028235e38', 99999999999999999999999999999999999999, '', E'line1\nline2\ttab \"q\" ''s'' \\ back 世界🎉', repeat('x', 100000), '0001-01-01', '0001-01-01 00:00:00', '2024-06-15 10:30:00+14:00', '{"a": [1, null, {"b": "c"}], "d": {"e": null}}', NULL, NULL, NULL, 5, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'x', '2023-01-01 00:00:00', 2.5, 'NaN', 'Infinity', '12:34:56.123456', '12:34:56.123456+05:30', '1234.56', '192.168.1.5/24', '192.168.100.128/25', '08:00:2b:01:02:03', '08:00:2b:01:02:03:04:05', B'10101010', '((1,2),(3,4))', '{1,2,3}', '[(1,2),(3,4)]', '[(1,2),(3,4)]', 'a fat cat', 'fat & rat', '[2023-01-01 00:00:00,2023-01-02 00:00:00)', '16/B374D848', 'happy', '"a"=>"1", "b"=>"2"',
-				101
-			)`, integrationTestTable)
-		_, err := db.ExecContext(ctx, query)
-		require.NoError(t, err, "Failed to execute %s operation", operation)
-		// insert a filtered doc, it would be filtered out by the filter, won't be synced into the destination
-		filteredQuery := fmt.Sprintf(`
-			INSERT INTO %s (
-				col_cursor, col_cursor_decimal, col_bigint, col_bool, col_char, col_character,
-				col_character_varying, col_date, col_decimal,
-				col_double_precision, col_float4, col_int, col_int2,
-				col_integer, col_interval, col_json, col_jsonb,
-				col_name, col_numeric, col_real, col_text,
-				col_timestamp, col_timestamptz, col_uuid, col_varbit, col_xml,
-				col_point, col_polygon, col_circle, col_numeric_wide, col_numeric_rounded, col_numeric_tiny, col_numeric_rounded_wide,
-				excludedColumn
-			) VALUES (
-				-1, 9999999999999999.9999, 111111111111111, FALSE, 'x', 'filtered',
-				'filtered_val', '2021-06-15', 50.123,
-				50.123, 50.0, 0, 0, 0,
-				'0 hours', '{"filtered": true}', '{"filtered": true}',
-				'filtered_name', 50.123, 50.0, 'filtered text',
-				'2021-06-15 10:00:00', '2021-06-15 10:00:00+00',
-				'00000000-0000-0000-0000-000000000000', B'000000',
-				'<filtered>value</filtered>',
-				'(0.0,0.0)'::point,
-				'((0,0),(0,0),(0,0),(0,0),(0,0))'::polygon,
-				'<(0,0),0.0>'::circle, 0, 0, 0, 0,
-				200
-			)`, integrationTestTable)
-		_, err = db.ExecContext(ctx, filteredQuery)
-		require.NoError(t, err, "Failed to insert filtered test data row")
+		insertCDCRows(ctx, t, db, integrationTestTable, "varchar_val")
 		return
 
 	case "insert_2pc":
@@ -297,145 +337,10 @@ func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig,
 			)`, integrationTestTable)
 
 	case "update":
-		query = fmt.Sprintf(`
-			UPDATE %s SET
-				col_bigint = 123456789012340,
-				col_bool = FALSE,
-				col_char = 'd',
-				col_character = 'update_val',
-				col_character_varying = 'updated val',
-				col_date = '2024-07-01',
-				col_decimal = 12345678901234.5678,
-				col_double_precision = 987.654321,
-				col_float4 = 543.21,
-				col_int = 321,
-				col_cursor = NULL,
-				col_cursor_decimal = NULL,
-				col_int2 = 321,
-				col_integer = 54321,
-				col_interval = '2 hours',
-				col_json = '{"new": "json"}',
-				col_jsonb = '{"new": "jsonb"}',
-				col_name = 'updated_name',
-				col_numeric = 321.00,
-				col_real = 321.00,
-				col_text = 'updated text',
-				col_timestamp = '2024-07-01 15:30:00.573605',
-				col_timestamptz = '2024-07-01 15:30:00.573605+00',
-				col_uuid = '00000000-0000-0000-0000-000000000000',
-				col_varbit = B'111000',
-				col_xml = '<updated>value</updated>',
-				col_point = '(15.5,25.5)'::point,
-				col_polygon = '((5,5),(15,5),(15,15),(5,15),(5,5))'::polygon,
-				col_circle = '<(10,10),5.5>'::circle,
-				col_numeric_wide = 98765432109876543210987654321098765432.98,
-				col_numeric_rounded = 87654321,
-				col_numeric_tiny = 0.00456,
-				col_numeric_rounded_wide = 9876543210987654321098765432109876543200000,
-				excludedColumn = 102,
-				includedColumn = 202,
-				col_int2_edge = 32767,
-				col_int4_edge = 2147483647,
-				col_int8_edge = 9223372036854775807,
-				col_float8_max = '-1.7976931348623157e308',
-				col_float8_tiny = '-5e-324',
-				col_float8_negzero = '0',
-				col_float4_max = '-3.4028235e38',
-				col_numeric_38 = -99999999999999999999999999999999999999,
-				col_text_empty = NULL,
-				col_text_special = '',
-				col_text_long = 'short',
-				col_date_edge = '9999-12-31',
-				col_ts_edge = '9999-12-31 23:59:59.999999',
-				col_tstz_offset = '2024-06-15 10:30:00-12:00',
-				col_jsonb_nested = '{}',
-				col_json_nullable = '{}',
-				col_bool_null = TRUE,
-				col_null_to_val = 5,
-				col_val_to_null = NULL,
-				col_null_stay = NULL,
-				col_null_bigint = 9223372036854775807,
-				col_null_numeric = -1.5,
-				col_null_double = 1.5,
-				col_null_text = '',
-				col_null_date = '2024-01-01',
-				col_null_ts = '2024-01-01 00:00:00',
-				col_null_uuid = '123e4567-e89b-12d3-a456-426614174000',
-				col_val_to_null_text = NULL,
-				col_val_to_null_ts = NULL,
-				col_val_to_null_numeric = NULL,
-				col_float_nan = 'Infinity',
-				col_float_inf = '-Infinity',
-				col_time = '23:59:59',
-				col_timetz = '01:02:03-08:00',
-				col_money = '-99.99',
-				col_inet = '10.0.0.1',
-				col_cidr = '10.1.0.0/16',
-				col_macaddr = '08:00:2b:ff:fe:01',
-				col_macaddr8 = '08:00:2b:ff:fe:01:02:03',
-				col_bit = B'01010101',
-				col_box = '((0,0),(5,5))',
-				col_line = '{4,5,6}',
-				col_lseg = '[(5,6),(7,8)]',
-				col_path = '((1,1),(2,2),(3,1))',
-				col_tsvector = 'sat on mat',
-				col_tsquery = 'cat | dog',
-				col_tsrange = '(2024-01-01 00:00:00,2024-06-01 00:00:00]',
-				col_pg_lsn = '0/16B3748',
-				col_enum = 'sad',
-				col_hstore = '"c"=>"3"'
-			WHERE col_bigserial = 1`, integrationTestTable)
+		query = updateQuery(integrationTestTable, "updated val")
 
 	case "delete":
 		query = fmt.Sprintf("DELETE FROM %s WHERE col_bigserial = 1", integrationTestTable)
-
-	case "reset_cdc_config":
-		dropQuery := fmt.Sprintf(`SELECT pg_drop_replication_slot('%s')
-						WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = '%s');`, replicationSlot, replicationSlot)
-		_, err := db.ExecContext(ctx, dropQuery)
-		require.NoError(t, err, fmt.Sprintf("failed to execute %s operation", operation), err)
-
-		createQuery := fmt.Sprintf(`SELECT pg_create_logical_replication_slot('%s', 'pgoutput');`, replicationSlot)
-		_, err = db.ExecContext(ctx, createQuery)
-		require.NoError(t, err, fmt.Sprintf("failed to execute %s operation", operation), err)
-
-		_, err = db.ExecContext(ctx, fmt.Sprintf("DROP PUBLICATION IF EXISTS %s;", cdcPublicationName))
-		require.NoError(t, err, fmt.Sprintf("failed to drop publication %s", cdcPublicationName))
-
-		_, err = db.ExecContext(ctx, fmt.Sprintf("CREATE PUBLICATION %s FOR ALL TABLES;", cdcPublicationName))
-		require.NoError(t, err, fmt.Sprintf("failed to create publication %s", cdcPublicationName))
-		return
-
-	case "setup_cdc":
-		for _, cdcStream := range performanceCDCStreams {
-			_, err := db.ExecContext(ctx, fmt.Sprintf("TRUNCATE TABLE %s", cdcStream))
-			require.NoError(t, err, fmt.Sprintf("failed to execute %s operation", operation), err)
-		}
-		return
-
-	case "bulk_cdc_data_insert":
-		// insert records in batches
-		batchSize := 300_000
-		totalRows := 15_000_000
-		backfillStreams := performance.GetBackfillStreamsFromCDC(performanceCDCStreams)
-
-		err := testutils.Concurrent(ctx, performanceCDCStreams, len(performanceCDCStreams), func(ctx context.Context, cdcStream string, executionNumber int) error {
-			for offset := 0; offset < totalRows; offset += batchSize {
-				query := fmt.Sprintf(
-					`INSERT INTO %s
-					 SELECT * FROM %s
-					 ORDER BY id
-					 LIMIT %d OFFSET %d`,
-					cdcStream, backfillStreams[executionNumber], batchSize, offset,
-				)
-				if _, err := db.ExecContext(ctx, query); err != nil {
-					return fmt.Errorf("stream: %s, offset: %d, error: %s", cdcStream, offset, err)
-				}
-			}
-			return nil
-		})
-		require.NoError(t, err, fmt.Sprintf("failed to execute %s operation", operation), err)
-		return
 
 	case "evolve-schema":
 		// col_decimal widens its precision, which iceberg promotes in place, its identity partitions included
@@ -488,27 +393,6 @@ func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig,
 	case "memory_toast_update":
 		query = fmt.Sprintf("UPDATE %s SET col_ts = now()", integrationTestTable)
 
-	case "create-slot":
-		_, _ = db.ExecContext(ctx, fmt.Sprintf(`SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '%s' AND NOT active`, replicationSlot))
-		query = fmt.Sprintf(`SELECT pg_create_logical_replication_slot('%s', 'pgoutput')`, replicationSlot)
-
-	case "release-wal":
-		// The postgres compose stack's olake_slot, which no test reads, keeps all WAL: move it to the end so the seeds' WAL
-		// is freed. A logical slot frees WAL only up to a point the previous advance found, so it is advanced twice,
-		// after a CHECKPOINT that writes such a point; the last CHECKPOINT removes the freed WAL.
-		query = `CHECKPOINT;
-			SELECT pg_replication_slot_advance(slot_name, pg_current_wal_lsn()) FROM pg_replication_slots
-			WHERE slot_name = 'olake_slot' AND NOT active;
-			CHECKPOINT;
-			SELECT pg_replication_slot_advance(slot_name, pg_current_wal_lsn()) FROM pg_replication_slots
-			WHERE slot_name = 'olake_slot' AND NOT active;
-			CHECKPOINT`
-
-	case "drop-slot":
-		// Asserted like every other op: the NOT-active guard makes "nothing to drop" a no-op,
-		// so an error here means the cleanup itself is broken.
-		query = fmt.Sprintf(`SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '%s' AND NOT active`, replicationSlot)
-
 	default:
 		t.Fatalf("Unsupported operation: %s", operation)
 	}
@@ -517,8 +401,160 @@ func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig,
 	require.NoError(t, err, "Failed to execute %s operation", operation)
 }
 
+// insertCDCRows inserts the row the CDC insert case syncs, with varcharVal in its varchar column, and a row the filter drops.
+func insertCDCRows(ctx context.Context, t *testing.T, db *sqlx.DB, tableName, varcharVal string) {
+	t.Helper()
+	query := fmt.Sprintf(`
+		INSERT INTO %s (
+			col_cursor, col_cursor_decimal, col_bigint, col_bool, col_char, col_character,
+			col_character_varying, col_date, col_decimal,
+			col_double_precision, col_float4, col_int, col_int2,
+			col_integer, col_interval, col_json, col_jsonb,
+			col_name, col_numeric, col_real, col_text,
+			col_timestamp, col_timestamptz, col_uuid, col_varbit, col_xml,
+			col_point, col_polygon, col_circle, col_numeric_wide, col_numeric_rounded, col_numeric_tiny, col_numeric_rounded_wide,
+			col_int2_edge, col_int4_edge, col_int8_edge, col_float8_max, col_float8_tiny, col_float8_negzero, col_float4_max, col_numeric_38, col_text_empty, col_text_special, col_text_long, col_date_edge, col_ts_edge, col_tstz_offset, col_jsonb_nested, col_json_nullable, col_bool_null, col_null_to_val, col_val_to_null, col_null_stay, col_null_bigint, col_null_numeric, col_null_double, col_null_text, col_null_date, col_null_ts, col_null_uuid, col_val_to_null_text, col_val_to_null_ts, col_val_to_null_numeric, col_float_nan, col_float_inf, col_time, col_timetz, col_money, col_inet, col_cidr, col_macaddr, col_macaddr8, col_bit, col_box, col_line, col_lseg, col_path, col_tsvector, col_tsquery, col_tsrange, col_pg_lsn, col_enum, col_hstore,
+			excludedColumn
+		) VALUES (
+			6, 6, 123456789012345, TRUE, 'c', 'charac_val',
+			'%[2]s', '2023-01-01', 123.45,
+			123.456789, 123.45, 123, 123, 12345,
+			'1 hour', '{"key": "value"}', '{"key": "value"}',
+			'test_name', 123.45, 123.45, 'sample text',
+			'2023-01-01 12:00:00.573605', '2023-01-01 12:00:00.573605+00',
+			'123e4567-e89b-12d3-a456-426614174000', B'101010',
+			'<tag>value</tag>',
+			'(10.5,20.5)'::point,
+			'((0,0),(10,0),(10,10),(0,10),(0,0))'::polygon,
+			'<(5,5),3.5>'::circle, 12345678901234567890123456789012345678.12, 12345678, 0.00123, 1234567890123456789012345678901234567800000,
+			-32768, -2147483648, -9223372036854775808, '1.7976931348623157e308', '5e-324', '-0', '3.4028235e38', 99999999999999999999999999999999999999, '', E'line1\nline2\ttab \"q\" ''s'' \\ back 世界🎉', repeat('x', 100000), '0001-01-01', '0001-01-01 00:00:00', '2024-06-15 10:30:00+14:00', '{"a": [1, null, {"b": "c"}], "d": {"e": null}}', NULL, NULL, NULL, 5, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'x', '2023-01-01 00:00:00', 2.5, 'NaN', 'Infinity', '12:34:56.123456', '12:34:56.123456+05:30', '1234.56', '192.168.1.5/24', '192.168.100.128/25', '08:00:2b:01:02:03', '08:00:2b:01:02:03:04:05', B'10101010', '((1,2),(3,4))', '{1,2,3}', '[(1,2),(3,4)]', '[(1,2),(3,4)]', 'a fat cat', 'fat & rat', '[2023-01-01 00:00:00,2023-01-02 00:00:00)', '16/B374D848', 'happy', '"a"=>"1", "b"=>"2"',
+			101
+		)`, tableName, varcharVal)
+	_, err := db.ExecContext(ctx, query)
+	require.NoError(t, err, "Failed to execute insert operation")
+	// insert a filtered doc, it would be filtered out by the filter, won't be synced into the destination
+	filteredQuery := fmt.Sprintf(`
+		INSERT INTO %s (
+			col_cursor, col_cursor_decimal, col_bigint, col_bool, col_char, col_character,
+			col_character_varying, col_date, col_decimal,
+			col_double_precision, col_float4, col_int, col_int2,
+			col_integer, col_interval, col_json, col_jsonb,
+			col_name, col_numeric, col_real, col_text,
+			col_timestamp, col_timestamptz, col_uuid, col_varbit, col_xml,
+			col_point, col_polygon, col_circle, col_numeric_wide, col_numeric_rounded, col_numeric_tiny, col_numeric_rounded_wide,
+			excludedColumn
+		) VALUES (
+			-1, 9999999999999999.9999, 111111111111111, FALSE, 'x', 'filtered',
+			'filtered_val', '2021-06-15', 50.123,
+			50.123, 50.0, 0, 0, 0,
+			'0 hours', '{"filtered": true}', '{"filtered": true}',
+			'filtered_name', 50.123, 50.0, 'filtered text',
+			'2021-06-15 10:00:00', '2021-06-15 10:00:00+00',
+			'00000000-0000-0000-0000-000000000000', B'000000',
+			'<filtered>value</filtered>',
+			'(0.0,0.0)'::point,
+			'((0,0),(0,0),(0,0),(0,0),(0,0))'::polygon,
+			'<(0,0),0.0>'::circle, 0, 0, 0, 0,
+			200
+		)`, tableName)
+	_, err = db.ExecContext(ctx, filteredQuery)
+	require.NoError(t, err, "Failed to insert filtered test data row")
+}
+
+// updateQuery is the statement of the update case, with updatedVarchar in the varchar column.
+func updateQuery(tableName, updatedVarchar string) string {
+	return fmt.Sprintf(`
+		UPDATE %s SET
+			col_bigint = 123456789012340,
+			col_bool = FALSE,
+			col_char = 'd',
+			col_character = 'update_val',
+			col_character_varying = '%[2]s',
+			col_date = '2024-07-01',
+			col_decimal = 12345678901234.5678,
+			col_double_precision = 987.654321,
+			col_float4 = 543.21,
+			col_int = 321,
+			col_cursor = NULL,
+			col_cursor_decimal = NULL,
+			col_int2 = 321,
+			col_integer = 54321,
+			col_interval = '2 hours',
+			col_json = '{"new": "json"}',
+			col_jsonb = '{"new": "jsonb"}',
+			col_name = 'updated_name',
+			col_numeric = 321.00,
+			col_real = 321.00,
+			col_text = 'updated text',
+			col_timestamp = '2024-07-01 15:30:00.573605',
+			col_timestamptz = '2024-07-01 15:30:00.573605+00',
+			col_uuid = '00000000-0000-0000-0000-000000000000',
+			col_varbit = B'111000',
+			col_xml = '<updated>value</updated>',
+			col_point = '(15.5,25.5)'::point,
+			col_polygon = '((5,5),(15,5),(15,15),(5,15),(5,5))'::polygon,
+			col_circle = '<(10,10),5.5>'::circle,
+			col_numeric_wide = 98765432109876543210987654321098765432.98,
+			col_numeric_rounded = 87654321,
+			col_numeric_tiny = 0.00456,
+			col_numeric_rounded_wide = 9876543210987654321098765432109876543200000,
+			excludedColumn = 102,
+			includedColumn = 202,
+			col_int2_edge = 32767,
+			col_int4_edge = 2147483647,
+			col_int8_edge = 9223372036854775807,
+			col_float8_max = '-1.7976931348623157e308',
+			col_float8_tiny = '-5e-324',
+			col_float8_negzero = '0',
+			col_float4_max = '-3.4028235e38',
+			col_numeric_38 = -99999999999999999999999999999999999999,
+			col_text_empty = NULL,
+			col_text_special = '',
+			col_text_long = 'short',
+			col_date_edge = '9999-12-31',
+			col_ts_edge = '9999-12-31 23:59:59.999999',
+			col_tstz_offset = '2024-06-15 10:30:00-12:00',
+			col_jsonb_nested = '{}',
+			col_json_nullable = '{}',
+			col_bool_null = TRUE,
+			col_null_to_val = 5,
+			col_val_to_null = NULL,
+			col_null_stay = NULL,
+			col_null_bigint = 9223372036854775807,
+			col_null_numeric = -1.5,
+			col_null_double = 1.5,
+			col_null_text = '',
+			col_null_date = '2024-01-01',
+			col_null_ts = '2024-01-01 00:00:00',
+			col_null_uuid = '123e4567-e89b-12d3-a456-426614174000',
+			col_val_to_null_text = NULL,
+			col_val_to_null_ts = NULL,
+			col_val_to_null_numeric = NULL,
+			col_float_nan = 'Infinity',
+			col_float_inf = '-Infinity',
+			col_time = '23:59:59',
+			col_timetz = '01:02:03-08:00',
+			col_money = '-99.99',
+			col_inet = '10.0.0.1',
+			col_cidr = '10.1.0.0/16',
+			col_macaddr = '08:00:2b:ff:fe:01',
+			col_macaddr8 = '08:00:2b:ff:fe:01:02:03',
+			col_bit = B'01010101',
+			col_box = '((0,0),(5,5))',
+			col_line = '{4,5,6}',
+			col_lseg = '[(5,6),(7,8)]',
+			col_path = '((1,1),(2,2),(3,1))',
+			col_tsvector = 'sat on mat',
+			col_tsquery = 'cat | dog',
+			col_tsrange = '(2024-01-01 00:00:00,2024-06-01 00:00:00]',
+			col_pg_lsn = '0/16B3748',
+			col_enum = 'sad',
+			col_hstore = '"c"=>"3"'
+		WHERE col_bigserial = 1`, tableName, updatedVarchar)
+}
+
 // insertTestData inserts test data into the specified table
-func insertTestData(ctx context.Context, t *testing.T, db *sqlx.DB, tableName string) {
+func insertTestData(ctx context.Context, t *testing.T, db *sqlx.DB, tableName, varcharVal string) {
 	t.Helper()
 
 	for i := 1; i <= 5; i++ {
@@ -535,10 +571,10 @@ func insertTestData(ctx context.Context, t *testing.T, db *sqlx.DB, tableName st
 			excludedColumn
 		) VALUES (
 			%[2]d, %[2]d, 123456789012345, DEFAULT, TRUE, 'c', 'charac_val',
-			'varchar_val', '2023-01-01', 123.45,
+			'%[4]s', '2023-01-01', 123.45,
 			123.456789, 123.45, 123, 123, 12345, '1 hour', '{"key": "value"}',
 			'{"key": "value"}', 'test_name', 123.45, 123.45,
-			'sample text', repeat('t', %d), '2023-01-01 12:00:00.573605',
+			'sample text', repeat('t', %[3]d), '2023-01-01 12:00:00.573605',
 			'2023-01-01 12:00:00.573605+00',
 			'123e4567-e89b-12d3-a456-426614174000', B'101010',
 			'<tag>value</tag>',
@@ -547,7 +583,7 @@ func insertTestData(ctx context.Context, t *testing.T, db *sqlx.DB, tableName st
 			'<(5,5),3.5>'::circle, 12345678901234567890123456789012345678.12, 12345678, 0.00123, 1234567890123456789012345678901234567800000,
 			-32768, -2147483648, -9223372036854775808, '1.7976931348623157e308', '5e-324', '-0', '3.4028235e38', 99999999999999999999999999999999999999, '', E'line1\nline2\ttab \"q\" ''s'' \\ back 世界🎉', repeat('x', 100000), '0001-01-01', '0001-01-01 00:00:00', '2024-06-15 10:30:00+14:00', '{"a": [1, null, {"b": "c"}], "d": {"e": null}}', NULL, NULL, NULL, 5, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'x', '2023-01-01 00:00:00', 2.5, 'NaN', 'Infinity', '12:34:56.123456', '12:34:56.123456+05:30', '1234.56', '192.168.1.5/24', '192.168.100.128/25', '08:00:2b:01:02:03', '08:00:2b:01:02:03:04:05', B'10101010', '((1,2),(3,4))', '{1,2,3}', '[(1,2),(3,4)]', '[(1,2),(3,4)]', 'a fat cat', 'fat & rat', '[2023-01-01 00:00:00,2023-01-02 00:00:00)', '16/B374D848', 'happy', '"a"=>"1", "b"=>"2"',
 			100
-		)`, tableName, i, integration.ToastValueLength)
+		)`, tableName, i, integration.ToastValueLength, varcharVal)
 
 		_, err := db.ExecContext(ctx, query)
 		require.NoError(t, err, "Failed to insert test data")

@@ -255,6 +255,21 @@ func TestReformatValue(t *testing.T) {
 			expected:    time.Time{},
 			expectedErr: fmt.Errorf("string does not start with date pattern (YYYY-MM-DD)"),
 		},
+		{
+			name:        "timestamp from signed char text",
+			dataType:    types.Timestamp,
+			value:       []int8{'2', '0', '2', '3', '-', '1', '0', '-', '0', '5', ' ', '1', '2', ':', '3', '0', ':', '4', '5'},
+			expected:    time.Date(2023, 10, 5, 12, 30, 45, 0, time.UTC),
+			expectedErr: nil,
+		},
+		{
+			// timestamps are read as timestamp columns, so an unparseable byte falls back to epoch
+			name:        "timestamp from signed char text with a high bit byte",
+			dataType:    types.Timestamp,
+			value:       []int8{'2', '0', '2', '3', '-', '1', '0', '-', '0', '5', -1},
+			expected:    time.Unix(0, 0).UTC(),
+			expectedErr: nil,
+		},
 
 		// ===== String =====
 		{
@@ -1175,6 +1190,7 @@ func TestReformatDate(t *testing.T) {
 		isTimestampInDB bool
 		expected        time.Time
 		expectedErr     error
+		errContains     []string
 	}{
 		// ===== []uint8 =====
 		{
@@ -1193,6 +1209,8 @@ func TestReformatDate(t *testing.T) {
 		},
 
 		// ===== []int8 =====
+		// a driver hands date text back as signed chars; high-bit bytes must reach the parser unchanged,
+		// and the parse error quotes the string it got, which is how the error cases observe that
 		{
 			name:            "int8 slice valid",
 			v:               []int8{'2', '0', '2', '3', '-', '1', '0', '-', '0', '5'},
@@ -1206,6 +1224,55 @@ func TestReformatDate(t *testing.T) {
 			isTimestampInDB: true,
 			expected:        time.Unix(0, 0).UTC(),
 			expectedErr:     nil,
+		},
+		{
+			name:            "int8 slice datetime",
+			v:               []int8{'2', '0', '2', '3', '-', '1', '0', '-', '0', '5', ' ', '1', '2', ':', '3', '0', ':', '4', '5'},
+			isTimestampInDB: true,
+			expected:        time.Date(2023, 10, 5, 12, 30, 45, 0, time.UTC),
+		},
+		{
+			name:            "int8 slice empty",
+			v:               []int8{},
+			isTimestampInDB: true,
+			expected:        time.Time{},
+			expectedErr:     fmt.Errorf("string does not start with date pattern (YYYY-MM-DD)"),
+		},
+		{
+			name:            "int8 slice nil",
+			v:               []int8(nil),
+			isTimestampInDB: true,
+			expected:        time.Time{},
+			expectedErr:     fmt.Errorf("string does not start with date pattern (YYYY-MM-DD)"),
+		},
+		{
+			// dropping -1 leaves a date that parses cleanly, clamping it quotes a different byte
+			name:            "int8 slice trailing 0xff",
+			v:               []int8{'2', '0', '2', '3', '-', '1', '0', '-', '0', '5', -1},
+			isTimestampInDB: false,
+			expected:        time.Time{},
+			errContains:     []string{`\xff`},
+		},
+		{
+			name:            "int8 slice consecutive high bit bytes",
+			v:               []int8{'2', '0', '2', '3', '-', '1', '0', '-', '0', '5', -61, -87},
+			isTimestampInDB: false,
+			expected:        time.Time{},
+			errContains:     []string{`\xc3\xa9`},
+		},
+		{
+			name:            "int8 slice extremes",
+			v:               []int8{'2', '0', '2', '3', '-', '1', '0', '-', '0', '5', -128, 127},
+			isTimestampInDB: false,
+			expected:        time.Time{},
+			errContains:     []string{`\x80`, "\x7f"},
+		},
+		{
+			// a timestamp column swallows the parse failure and falls back to epoch
+			name:            "int8 slice trailing 0xff on a timestamp column",
+			v:               []int8{'2', '0', '2', '3', '-', '1', '0', '-', '0', '5', -1},
+			isTimestampInDB: true,
+			expected:        time.Unix(0, 0).UTC(),
 		},
 
 		// ===== int64 =====
@@ -1424,13 +1491,25 @@ func TestReformatDate(t *testing.T) {
 			expectedErr:     nil,
 		},
 	}
+
+	old := constants.LoadedStateVersion
+	t.Cleanup(func() { constants.LoadedStateVersion = old })
+
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			constants.LoadedStateVersion = constants.LatestStateVersion
 			result, err := ReformatDate(tc.v, tc.isTimestampInDB)
 
-			if tc.expectedErr != nil {
+			switch {
+			case tc.expectedErr != nil:
 				assert.Equal(t, tc.expectedErr, err)
-			} else {
+			case len(tc.errContains) > 0:
+				if assert.Error(t, err) {
+					for _, want := range tc.errContains {
+						assert.Contains(t, err.Error(), want)
+					}
+				}
+			default:
 				assert.NoError(t, err)
 			}
 			assert.Equal(t, tc.expected, result)

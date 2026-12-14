@@ -15,15 +15,28 @@ import (
 	"github.com/datazip-inc/olake/tests/testutils/require"
 )
 
+// mongodbDefaultTableKey is the key of the mongodb suite's default table: its entry in cfg.Tables and the
+// tableKey every ExecuteQuery call names. It is a table key, not the driver name, even though the
+// value is the same.
+const mongodbDefaultTableKey = "mongodb"
+
 // mongodbTestConfig builds the config every mongodb suite shares: the source, the namespace and the stream settings.
 func mongodbTestConfig(t *testing.T, opts ...testutils.TestConfigOption) *testutils.TestConfig {
 	cfg, err := testutils.NewTestConfig(t, constants.MongoDB, "olake_mongodb_test", ExecuteQuery, opts...)
 	require.NoError(t, err, "failed to build the test config")
-	cfg.CursorField = "id_cursor:id_int"
-	cfg.PartitionRegex = "/{_id,identity}"
-	cfg.ColumnToExclude = "excludedColumn"
 	cfg.SkipSchemaEvolution = true
-	cfg.FilterConfig = `{
+
+	return cfg
+}
+
+// mongodbStreamSettings are the stream settings of the driver-named table: its cursor, partition regex,
+// excluded column and filter. It builds a new value on every call, so a suite can change its own copy.
+func mongodbStreamSettings() testutils.StreamSettings {
+	return testutils.StreamSettings{
+		CursorField:     "id_cursor:id_int",
+		PartitionRegex:  "/{_id,identity}",
+		ExcludedColumns: []string{"excludedColumn"},
+		FilterConfig: `{
 			"logical_operator": "And",
 			"conditions": [
 				{
@@ -37,32 +50,41 @@ func mongodbTestConfig(t *testing.T, opts ...testutils.TestConfigOption) *testut
 					"value": "2022-07-01T15:30:00.000+00:00"
 				}
 			]
-		}`
-
-	return cfg
+		}`,
+	}
 }
 
-// mongodbBaseConfig is mongodbTestConfig with the integration suites' expected data.
-func mongodbBaseConfig(t *testing.T, opts ...testutils.TestConfigOption) *integration.TestHandler {
-	return &integration.TestHandler{
-		TestConfig:                mongodbTestConfig(t, opts...),
-		ExpectedData:              ExpectedMongoData,
-		DestinationDataTypeSchema: MongoToDestinationSchema,
-		TypeMapping:               MongoTypeMapping(),
-		ParquetTypeMapping:        MongoParquetTypeMapping(),
-		DefaultCDCColumnsSchema:   ExpectedMongoDBDefaultCDCColumnsSchema,
+// mongodbTables lists the tables of the mongodb catalog templates. Each entry is one table; add a
+// table by adding an entry here, keyed by its table key. It builds a new map on every call, because a suite assigns into
+// the handler's tables and parallel suites must not share them.
+func mongodbTables() map[string]*testutils.TableSpec {
+	return map[string]*testutils.TableSpec{
+		mongodbDefaultTableKey: {StreamSettings: mongodbStreamSettings()},
 	}
+}
+
+// mongodbBaseConfig is mongodbTestConfig with its tables, which hold only their stream settings; a suite
+// that verifies rows sets their expected data.
+func mongodbBaseConfig(t *testing.T, opts ...testutils.TestConfigOption) *integration.TestHandler {
+	cfg := integration.NewHandler(t, mongodbTestConfig(t, opts...), mongodbTables())
+	cfg.TypeMapping = MongoTypeMapping()
+	cfg.ParquetTypeMapping = MongoParquetTypeMapping()
+	cfg.DefaultCDCColumnsSchema = ExpectedMongoDBDefaultCDCColumnsSchema
+	return cfg
 }
 
 func TestMongodbDiscover(t *testing.T) {
 	mongodbBaseConfig(t).TestDiscover(t)
 }
 
-// mongodbSyncConfig adds to mongodbBaseConfig what the sync suites verify after the update sync.
+// mongodbSyncConfig adds to mongodbBaseConfig what the sync suites verify: the rows before and after the
+// update sync, and their destination types.
 func mongodbSyncConfig(t *testing.T, opts ...testutils.TestConfigOption) *integration.TestHandler {
 	cfg := mongodbBaseConfig(t, opts...)
-	cfg.ExpectedUpdatedData = ExpectedUpdatedData
-	cfg.UpdatedDestinationDataTypeSchema = UpdatedMongoToDestinationSchema
+	cfg.Tables[mongodbDefaultTableKey].ExpectedData = ExpectedMongoData
+	cfg.Tables[mongodbDefaultTableKey].DestinationDataTypeSchema = MongoToDestinationSchema
+	cfg.Tables[mongodbDefaultTableKey].ExpectedUpdatedData = ExpectedUpdatedData
+	cfg.Tables[mongodbDefaultTableKey].UpdatedDestinationDataTypeSchema = UpdatedMongoToDestinationSchema
 	return cfg
 }
 
@@ -73,12 +95,17 @@ func TestMongodbSync(t *testing.T) {
 
 func TestMongodb2PC(t *testing.T) {
 	t.Parallel()
-	mongodbBaseConfig(t).Test2PCIntegration(t)
+	cfg := mongodbBaseConfig(t)
+	cfg.Tables[mongodbDefaultTableKey].ExpectedData = ExpectedMongoData
+	cfg.Tables[mongodbDefaultTableKey].DestinationDataTypeSchema = MongoToDestinationSchema
+	cfg.Test2PCIntegration(t)
 }
 
 func TestMongodbPerformance(t *testing.T) {
 	cfg, err := testutils.NewTestConfig(t, constants.MongoDB, "twitter_data", ExecuteQuery)
 	require.NoError(t, err, "failed to build the test config")
+	// the default table, so the config lists its tables like every other suite
+	cfg.Tables = map[string]*testutils.TableSpec{mongodbDefaultTableKey: {}}
 
 	perf := &performance.TestHandler{
 		TestConfig:      cfg,
@@ -122,8 +149,8 @@ func TestMongodbMemory(t *testing.T) {
 			memoryTest := testCases[name]
 			cfg, err := testutils.NewTestConfig(t, constants.MongoDB, "olake_mongodb_test", ExecuteQuery)
 			require.NoError(t, err, "failed to build the test config")
-			// Read by the incremental cases only.
-			cfg.CursorField = "col_ts"
+			// The cursor is read by the incremental cases only.
+			cfg.Tables = map[string]*testutils.TableSpec{mongodbDefaultTableKey: {StreamSettings: testutils.StreamSettings{CursorField: "col_ts"}}}
 
 			cfg.ExecuteQuery(t.Context(), t, cfg, "drop")
 			cfg.ExecuteQuery(t.Context(), t, cfg, memoryTest.seed)
@@ -144,7 +171,9 @@ func TestMongodbCompatibility(t *testing.T) {
 	t.Parallel()
 	testHandler := &compatibility.TestHandler{
 		NewConfig: func(t *testing.T, version string) *testutils.TestConfig {
-			return mongodbTestConfig(t, testutils.WithDriverVersion(version))
+			cfg := mongodbTestConfig(t, testutils.WithDriverVersion(version))
+			cfg.Tables = map[string]*testutils.TableSpec{mongodbDefaultTableKey: {StreamSettings: mongodbStreamSettings()}}
+			return cfg
 		},
 		DestinationSchema: MongoToDestinationSchema,
 		ColumnTypes:       seedColumnTypes(),

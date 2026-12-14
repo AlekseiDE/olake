@@ -38,8 +38,17 @@ func compareSyncMode(t *testing.T, diag *diagnostics, policies *assertionPolicie
 	spark, err := testutils.SparkSession(ctx, t)
 	require.NoError(t, err, "failed to connect to Spark Connect server")
 
+	// Both sides were built from the same NewConfig, so they drive the same table keys.
+	for _, key := range sideTableKeys(reference) {
+		compareTable(ctx, t, diag, spark, policies, reference, upgraded, group, v, baselineRelease, key)
+	}
+}
+
+// compareTable asserts the upgrade run's destination table for one table key is indistinguishable
+// from the reference run's.
+func compareTable(ctx context.Context, t *testing.T, diag *diagnostics, spark sql.SparkSession, policies *assertionPolicies, reference, upgraded *testutils.TestConfig, group compatibilityGroup, v compatibilitySyncMode, baselineRelease, key string) {
 	referenceDB, upgradedDB := reference.DestinationDB, upgraded.DestinationDB
-	referenceTable, upgradedTable := reference.GetTableName(), upgraded.GetTableName()
+	referenceTable, upgradedTable := reference.TableName(key), upgraded.TableName(key)
 	var referenceOutput, upgradedOutput string
 	switch group.destination {
 	case "iceberg":
@@ -50,12 +59,12 @@ func compareSyncMode(t *testing.T, diag *diagnostics, policies *assertionPolicie
 		upgradedOutput = parquetView(ctx, t, spark, upgradedDB, upgradedTable, "upgraded")
 		if referenceOutput == "" || upgradedOutput == "" {
 			if (referenceOutput == "") != (upgradedOutput == "") {
-				diag.fatalf(t, "only one run produced parquet files for %s (reference %q, upgrade %q): the binaries disagree about whether this case writes output", v.name, referenceDB, upgradedDB)
+				diag.fatalf(t, "only one run produced parquet files for %s table %s (reference %q, upgrade %q): the binaries disagree about whether this case writes output", v.name, key, referenceDB, upgradedDB)
 			}
 			if !v.emptyFinalState {
-				diag.fatalf(t, "neither run left parquet files for %s (reference %q, upgrade %q), but its last case writes rows: both binaries produced nothing where output is expected", v.name, referenceDB, upgradedDB)
+				diag.fatalf(t, "neither run left parquet files for %s table %s (reference %q, upgrade %q), but its last case writes rows: both binaries produced nothing where output is expected", v.name, key, referenceDB, upgradedDB)
 			}
-			t.Logf("verified: neither run leaves parquet files for %s -- its last case is a delete-only batch, which writes none", v.name)
+			t.Logf("verified: neither run leaves parquet files for %s table %s -- its last case is a delete-only batch, which writes none", v.name, key)
 			return
 		}
 	default:
@@ -86,7 +95,8 @@ func compareSyncMode(t *testing.T, diag *diagnostics, policies *assertionPolicie
 	case "parquet":
 		referenceMetadata = testutils.ReadParquetMetadata(ctx, t, referenceDB, referenceTable)
 		upgradedMetadata = testutils.ReadParquetMetadata(ctx, t, upgradedDB, upgradedTable)
-		partitionColumns = reference.PartitionColumns()
+		// both sides were set up from the same settings, so the reference side's stand for both
+		partitionColumns = reference.Tables[key].PartitionColumns()
 	}
 	compareDestinationMetadata(t, diag, referenceMetadata, upgradedMetadata, opaquePartitions(partitionColumns, typeOnly), typeOnly)
 }

@@ -46,7 +46,66 @@ func execCDCMetadata(ctx context.Context, t *testing.T, db *sqlx.DB, query strin
 	return err
 }
 
+// ExecuteQuery runs operation on the source. A source-wide operation (the cases below) runs
+// once; any other operation is a table operation and runs on every table in conf.Tables, in key
+// order, through ExecuteTableQuery.
 func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig, operation string) {
+	t.Helper()
+
+	config := conf.SourceBaseConfig
+	dbName := config.String("database")
+	ensureSuiteDatabase(ctx, t, config, dbName)
+	connStr := fmt.Sprintf("sqlserver://%s:%s@%s:%d?database=%s&encrypt=disable",
+		config.String("username"),
+		config.String("password"),
+		config.Host("host"),
+		config.Int("port"),
+		dbName,
+	)
+	db, err := sqlx.ConnectContext(ctx, "sqlserver", connStr)
+	require.NoError(t, err, "failed to connect to mssql")
+	defer func() {
+		require.NoError(t, db.Close())
+	}()
+
+	switch operation {
+	case "drop-all":
+		require.NoError(t, execCDCMetadata(ctx, t, db, `
+			DECLARE @schema SYSNAME, @table SYSNAME, @capture SYSNAME, @drop NVARCHAR(MAX);
+			DECLARE tables CURSOR LOCAL FAST_FORWARD FOR
+				SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+				WHERE TABLE_TYPE = 'BASE TABLE'
+				AND TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'sys', 'cdc')
+				AND NOT (TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'systranschemas');
+			OPEN tables;
+			FETCH NEXT FROM tables INTO @schema, @table;
+			WHILE @@FETCH_STATUS = 0
+			BEGIN
+				SET @capture = NULL;
+				IF OBJECT_ID('cdc.change_tables') IS NOT NULL
+					SELECT @capture = capture_instance FROM cdc.change_tables
+					WHERE source_object_id = OBJECT_ID(QUOTENAME(@schema) + '.' + QUOTENAME(@table));
+				IF @capture IS NOT NULL
+					EXEC sys.sp_cdc_disable_table
+						@source_schema = @schema, @source_name = @table, @capture_instance = @capture;
+				SET @drop = N'DROP TABLE ' + QUOTENAME(@schema) + N'.' + QUOTENAME(@table);
+				EXEC sys.sp_executesql @drop;
+				FETCH NEXT FROM tables INTO @schema, @table;
+			END
+			CLOSE tables;
+			DEALLOCATE tables;`), "failed to drop all tables")
+
+	default:
+		for _, tableKey := range conf.TableKeys(t) {
+			ExecuteTableQuery(ctx, t, conf, tableKey, operation)
+		}
+		return
+	}
+}
+
+// ExecuteTableQuery runs a table operation on the one table keyed by tableKey, named with
+// conf.TableName(tableKey).
+func ExecuteTableQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig, tableKey, operation string) {
 	t.Helper()
 
 	// The suite picks the database, not just the table: separate tables still race on DDL like
@@ -71,7 +130,7 @@ func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig,
 	}()
 
 	// integration test uses only one stream for testing
-	integrationTestTable := conf.GetTableName()
+	integrationTestTable := conf.TableName(tableKey)
 
 	// A capture instance is SQL Server’s logical CDC stream for a table.
 	captureInstance := fmt.Sprintf("dbo_%s", integrationTestTable)
@@ -203,32 +262,6 @@ func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig,
 		// Wait until current_max_lsn >= start_lsn of the capture instance so CDC is ready for sync
 		verifyCDCEnabled(ctx, t, db, captureInstance)
 
-	case "drop-all":
-		require.NoError(t, execCDCMetadata(ctx, t, db, `
-			DECLARE @schema SYSNAME, @table SYSNAME, @capture SYSNAME, @drop NVARCHAR(MAX);
-			DECLARE tables CURSOR LOCAL FAST_FORWARD FOR
-				SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
-				WHERE TABLE_TYPE = 'BASE TABLE'
-				AND TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'sys', 'cdc')
-				AND NOT (TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'systranschemas');
-			OPEN tables;
-			FETCH NEXT FROM tables INTO @schema, @table;
-			WHILE @@FETCH_STATUS = 0
-			BEGIN
-				SET @capture = NULL;
-				IF OBJECT_ID('cdc.change_tables') IS NOT NULL
-					SELECT @capture = capture_instance FROM cdc.change_tables
-					WHERE source_object_id = OBJECT_ID(QUOTENAME(@schema) + '.' + QUOTENAME(@table));
-				IF @capture IS NOT NULL
-					EXEC sys.sp_cdc_disable_table
-						@source_schema = @schema, @source_name = @table, @capture_instance = @capture;
-				SET @drop = N'DROP TABLE ' + QUOTENAME(@schema) + N'.' + QUOTENAME(@table);
-				EXEC sys.sp_executesql @drop;
-				FETCH NEXT FROM tables INTO @schema, @table;
-			END
-			CLOSE tables;
-			DEALLOCATE tables;`), "failed to drop all tables")
-
 	case "drop":
 		// Disable CDC before dropping table to ensure capture instance is cleaned up
 		// This prevents "capture instance already exists" errors in subsequent test runs
@@ -257,84 +290,10 @@ func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig,
 		require.NoError(t, err, "failed to clean integration test table")
 
 	case "add":
-		insertTestData(ctx, t, db, integrationTestTable)
+		insertTestData(ctx, t, db, integrationTestTable, "varchar_val")
 
 	case "insert":
-		insertOne := fmt.Sprintf(`
-			INSERT INTO dbo.%s (
-				id_cursor, col_cursor_decimal,
-				col_tinyint, col_smallint, col_int, col_bigint,
-				col_decimal, col_numeric, col_smallmoney, col_money,
-				col_float, col_real, col_bit,
-				col_char, col_varchar, col_text, col_nchar, col_nvarchar, col_ntext,
-				col_date, col_time, col_smalldatetime, col_datetime, col_datetime2, col_datetimeoffset,
-				col_uniqueidentifier,
-				col_xml, col_sysname,
-				col_image, col_hierarchyid, col_sql_variant,
-				col_int_nullable, col_varchar_nullable, col_datetime2_nullable,
-				col_tinyint_edge, col_smallint_edge, col_int_edge, col_bigint_edge, col_decimal_38_0, col_decimal_38_38, col_money_edge, col_smallmoney_edge, col_float_max, col_float_tiny, col_real_max, col_date_edge, col_datetime_edge, col_datetime2_edge, col_dto_edge, col_smalldt_edge, col_time_edge, col_nvarchar_special, col_varchar_empty, col_nvarchar_max, col_bit_nullable, col_null_to_val, col_val_to_null, col_null_stay, col_null_bigint, col_null_decimal, col_null_float, col_null_nvarchar, col_null_date, col_null_datetime2, col_null_uniqueid, col_val_to_null_nvarchar, col_val_to_null_datetime2, col_val_to_null_decimal,
-				col_binary, col_varbinary,
-				created_at,
-				excludedColumn
-			) VALUES (
-				6, 6,
-				3, 5, 10, 19,
-				123.50, 10.12500, 1.2500, 2.5000,
-				123.50, 12.50, 1,
-				'char_val__', 'varchar_val', 'text_val', N'nchar_val_', N'nvarchar_val', N'ntext_val',
-				'2023-01-01', '12:00:00', '2023-01-01 12:00:00', '2023-01-01 12:00:00',
-				'2023-01-01 12:00:00.573605', '2023-01-01 12:00:00.573605 +00:00',
-				'123e4567-e89b-12d3-a456-426614174000',
-				'<xml>test</xml>', 'sysname_val',
-				0x43434343,
-				hierarchyid::Parse('/1/1/'), CAST('variant_base' AS sql_variant),
-				NULL, NULL, NULL,
-				0, -32768, -2147483648, -9223372036854775808, 99999999999999999999999999999999999999, 0.99999999999999999999999999999999999999, -922337203685477.5808, -214748.3648, 1.7976931348623157E+308, 2.2250738585072014E-308, 3.4028234E+38, '0001-01-01', '1753-01-01 00:00:00', '0001-01-01 00:00:00', '2024-06-15 10:30:00 +14:00', '1900-01-01 00:00:00', '00:00:00', N'line1' + NCHAR(10) + N'line2' + NCHAR(9) + N'tab "q" ''s'' \ back 世界🎉', '', REPLICATE(CAST(N'x' AS NVARCHAR(MAX)), 20000), NULL, NULL, 5, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, N'x', '2023-01-01 00:00:00', 2.50,
-				0x41424344, 0x4142434445,
-				'2023-01-01 12:00:00.573605',
-				101
-			);
-		`, integrationTestTable)
-		_, err := db.ExecContext(ctx, insertOne)
-		require.NoError(t, err, "failed to insert CDC row")
-
-		filteredQuery := fmt.Sprintf(`
-			INSERT INTO dbo.%s (
-					id_cursor, col_cursor_decimal,
-					col_tinyint, col_smallint, col_int, col_bigint,
-					col_decimal, col_numeric, col_smallmoney, col_money,
-					col_float, col_real, col_bit,
-					col_char, col_varchar, col_text, col_nchar, col_nvarchar, col_ntext,
-					col_date, col_time, col_smalldatetime, col_datetime, col_datetime2, col_datetimeoffset,
-					col_uniqueidentifier,
-					col_xml, col_sysname,
-					col_image, col_hierarchyid, col_sql_variant,
-					col_int_nullable, col_varchar_nullable, col_datetime2_nullable,
-				col_tinyint_edge, col_smallint_edge, col_int_edge, col_bigint_edge, col_decimal_38_0, col_decimal_38_38, col_money_edge, col_smallmoney_edge, col_float_max, col_float_tiny, col_real_max, col_date_edge, col_datetime_edge, col_datetime2_edge, col_dto_edge, col_smalldt_edge, col_time_edge, col_nvarchar_special, col_varchar_empty, col_nvarchar_max, col_bit_nullable, col_null_to_val, col_val_to_null, col_null_stay, col_null_bigint, col_null_decimal, col_null_float, col_null_nvarchar, col_null_date, col_null_datetime2, col_null_uniqueid, col_val_to_null_nvarchar, col_val_to_null_datetime2, col_val_to_null_decimal,
-					col_binary, col_varbinary,
-					created_at,
-					excludedColumn
-				) VALUES (
-					6, 9999999999999999.9999,
-					3, 5, 10, 19,
-					239835.89, 10.12500, 1.2500, 2.5000,
-					123.50, 12.50, 1,
-					'char_val__', 'varchar_val', 'text_val', N'nchar_val_', N'nvarchar_val', N'ntext_val',
-					'2023-01-01', '12:00:00', '2023-01-01 12:00:00', '2023-01-01 12:00:00',
-					'2023-01-01 12:00:00.573605', '2023-01-01 12:00:00.573605 +00:00',
-					'123e4567-e89b-12d3-a456-426614174000',
-					'<xml>test</xml>', 'sysname_val',
-					0x43434343,
-					hierarchyid::Parse('/1/1/'), CAST('variant_base' AS sql_variant),
-					NULL, NULL, NULL,
-					0, -32768, -2147483648, -9223372036854775808, 99999999999999999999999999999999999999, 0.99999999999999999999999999999999999999, -922337203685477.5808, -214748.3648, 1.7976931348623157E+308, 2.2250738585072014E-308, 3.4028234E+38, '0001-01-01', '1753-01-01 00:00:00', '0001-01-01 00:00:00', '2024-06-15 10:30:00 +14:00', '1900-01-01 00:00:00', '00:00:00', N'line1' + NCHAR(10) + N'line2' + NCHAR(9) + N'tab "q" ''s'' \ back 世界🎉', '', REPLICATE(CAST(N'x' AS NVARCHAR(MAX)), 20000), NULL, NULL, 5, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, N'x', '2023-01-01 00:00:00', 2.50,
-					0x41424344, 0x4142434445,
-					'2023-01-01 12:00:00.573605',
-					101
-			);
-		`, integrationTestTable)
-		_, err = db.ExecContext(ctx, filteredQuery)
-		require.NoError(t, err, "failed to insert filtered CDC row")
+		insertCDCRows(ctx, t, db, integrationTestTable, "varchar_val")
 
 	case "insert_2pc":
 		insertTwo := fmt.Sprintf(`
@@ -374,66 +333,7 @@ func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig,
 		require.NoError(t, err2, "failed to insert CDC row (insert_2pc)")
 
 	case "update":
-		updateRow := fmt.Sprintf(`
-			UPDATE dbo.%s SET
-				id_cursor = 100,
-				col_cursor_decimal = NULL,
-				col_bigint = 20,
-				col_decimal = 543.25,
-				col_money = 922337203685477.5807,
-				col_real = 321.0,
-				col_bit = 0,
-				col_varchar = 'updated varchar',
-				col_datetime2 = '2024-07-01 15:30:00.573605',
-				col_datetimeoffset = '2024-07-01 15:30:00.573605 +00:00',
-				col_uniqueidentifier = '00000000-0000-0000-0000-000000000000',
-				col_xml = '<xml>updated</xml>',
-				col_sysname = 'updated_sysname',
-				col_int_nullable = 123,
-				col_varchar_nullable = 'nullable updated',
-				col_datetime2_nullable = '2024-07-01 15:30:00.573605',
-				col_tinyint_edge = 255,
-				col_smallint_edge = 32767,
-				col_int_edge = 2147483647,
-				col_bigint_edge = 9223372036854775807,
-				col_decimal_38_0 = -99999999999999999999999999999999999999,
-				col_decimal_38_38 = -0.99999999999999999999999999999999999999,
-				col_money_edge = 922337203685477.5807,
-				col_smallmoney_edge = 214748.3647,
-				col_float_max = -1.7976931348623157E+308,
-				col_float_tiny = -2.2250738585072014E-308,
-				col_real_max = -3.4028234E+38,
-				col_date_edge = '9999-12-31',
-				col_datetime_edge = '9999-12-31 23:59:59.997',
-				col_datetime2_edge = '9999-12-31 23:59:59.999999',
-				col_dto_edge = '2024-06-15 10:30:00 -14:00',
-				col_smalldt_edge = '2079-06-06 23:59:00',
-				col_time_edge = '23:59:59',
-				col_nvarchar_special = N'',
-				col_varchar_empty = NULL,
-				col_nvarchar_max = N'short',
-				col_bit_nullable = 1,
-				col_null_to_val = 5,
-				col_val_to_null = NULL,
-				col_null_stay = NULL,
-				col_null_bigint = 9223372036854775807,
-				col_null_decimal = -1.5,
-				col_null_float = 1.5,
-				col_null_nvarchar = N'x',
-				col_null_date = '2024-01-01',
-				col_null_datetime2 = '2024-01-01 00:00:00',
-				col_null_uniqueid = '123e4567-e89b-12d3-a456-426614174000',
-				col_val_to_null_nvarchar = NULL,
-				col_val_to_null_datetime2 = NULL,
-				col_val_to_null_decimal = NULL,
-				col_binary = 0x45464748,
-				col_varbinary = 0x46,
-				created_at = '2024-07-01 15:30:00.573605',
-				excludedColumn = 102
-			WHERE id = 1;
-		`, integrationTestTable)
-		_, err := db.ExecContext(ctx, updateRow)
-		require.NoError(t, err, "failed to update CDC row")
+		updateCDCRow(ctx, t, db, integrationTestTable, "updated varchar")
 
 	case "delete":
 		_, err := db.ExecContext(ctx, fmt.Sprintf(`DELETE FROM dbo.%s WHERE id = 6;`, integrationTestTable))
@@ -625,7 +525,152 @@ func waitForCDCCapture(ctx context.Context, t *testing.T, db *sqlx.DB) {
 	t.Logf("waitForCDCCapture: max LSN did not advance within %v (capture job may have already scanned the change); proceeding", timeout)
 }
 
-func insertTestData(ctx context.Context, t *testing.T, db *sqlx.DB, tableName string) {
+// insertCDCRows inserts the row the CDC insert case syncs, with varcharVal in col_varchar, and a row the filter drops.
+func insertCDCRows(ctx context.Context, t *testing.T, db *sqlx.DB, tableName, varcharVal string) {
+	t.Helper()
+	insertOne := fmt.Sprintf(`
+		INSERT INTO dbo.%s (
+			id_cursor, col_cursor_decimal,
+			col_tinyint, col_smallint, col_int, col_bigint,
+			col_decimal, col_numeric, col_smallmoney, col_money,
+			col_float, col_real, col_bit,
+			col_char, col_varchar, col_text, col_nchar, col_nvarchar, col_ntext,
+			col_date, col_time, col_smalldatetime, col_datetime, col_datetime2, col_datetimeoffset,
+			col_uniqueidentifier,
+			col_xml, col_sysname,
+			col_image, col_hierarchyid, col_sql_variant,
+			col_int_nullable, col_varchar_nullable, col_datetime2_nullable,
+			col_tinyint_edge, col_smallint_edge, col_int_edge, col_bigint_edge, col_decimal_38_0, col_decimal_38_38, col_money_edge, col_smallmoney_edge, col_float_max, col_float_tiny, col_real_max, col_date_edge, col_datetime_edge, col_datetime2_edge, col_dto_edge, col_smalldt_edge, col_time_edge, col_nvarchar_special, col_varchar_empty, col_nvarchar_max, col_bit_nullable, col_null_to_val, col_val_to_null, col_null_stay, col_null_bigint, col_null_decimal, col_null_float, col_null_nvarchar, col_null_date, col_null_datetime2, col_null_uniqueid, col_val_to_null_nvarchar, col_val_to_null_datetime2, col_val_to_null_decimal,
+			col_binary, col_varbinary,
+			created_at,
+			excludedColumn
+		) VALUES (
+			6, 6,
+			3, 5, 10, 19,
+			123.50, 10.12500, 1.2500, 2.5000,
+			123.50, 12.50, 1,
+			'char_val__', '%[2]s', 'text_val', N'nchar_val_', N'nvarchar_val', N'ntext_val',
+			'2023-01-01', '12:00:00', '2023-01-01 12:00:00', '2023-01-01 12:00:00',
+			'2023-01-01 12:00:00.573605', '2023-01-01 12:00:00.573605 +00:00',
+			'123e4567-e89b-12d3-a456-426614174000',
+			'<xml>test</xml>', 'sysname_val',
+			0x43434343,
+			hierarchyid::Parse('/1/1/'), CAST('variant_base' AS sql_variant),
+			NULL, NULL, NULL,
+			0, -32768, -2147483648, -9223372036854775808, 99999999999999999999999999999999999999, 0.99999999999999999999999999999999999999, -922337203685477.5808, -214748.3648, 1.7976931348623157E+308, 2.2250738585072014E-308, 3.4028234E+38, '0001-01-01', '1753-01-01 00:00:00', '0001-01-01 00:00:00', '2024-06-15 10:30:00 +14:00', '1900-01-01 00:00:00', '00:00:00', N'line1' + NCHAR(10) + N'line2' + NCHAR(9) + N'tab "q" ''s'' \ back 世界🎉', '', REPLICATE(CAST(N'x' AS NVARCHAR(MAX)), 20000), NULL, NULL, 5, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, N'x', '2023-01-01 00:00:00', 2.50,
+			0x41424344, 0x4142434445,
+			'2023-01-01 12:00:00.573605',
+			101
+		);
+	`, tableName, varcharVal)
+	_, err := db.ExecContext(ctx, insertOne)
+	require.NoError(t, err, "failed to insert CDC row")
+
+	filteredQuery := fmt.Sprintf(`
+		INSERT INTO dbo.%s (
+				id_cursor, col_cursor_decimal,
+				col_tinyint, col_smallint, col_int, col_bigint,
+				col_decimal, col_numeric, col_smallmoney, col_money,
+				col_float, col_real, col_bit,
+				col_char, col_varchar, col_text, col_nchar, col_nvarchar, col_ntext,
+				col_date, col_time, col_smalldatetime, col_datetime, col_datetime2, col_datetimeoffset,
+				col_uniqueidentifier,
+				col_xml, col_sysname,
+				col_image, col_hierarchyid, col_sql_variant,
+				col_int_nullable, col_varchar_nullable, col_datetime2_nullable,
+				col_tinyint_edge, col_smallint_edge, col_int_edge, col_bigint_edge, col_decimal_38_0, col_decimal_38_38, col_money_edge, col_smallmoney_edge, col_float_max, col_float_tiny, col_real_max, col_date_edge, col_datetime_edge, col_datetime2_edge, col_dto_edge, col_smalldt_edge, col_time_edge, col_nvarchar_special, col_varchar_empty, col_nvarchar_max, col_bit_nullable, col_null_to_val, col_val_to_null, col_null_stay, col_null_bigint, col_null_decimal, col_null_float, col_null_nvarchar, col_null_date, col_null_datetime2, col_null_uniqueid, col_val_to_null_nvarchar, col_val_to_null_datetime2, col_val_to_null_decimal,
+				col_binary, col_varbinary,
+				created_at,
+				excludedColumn
+			) VALUES (
+				6, 9999999999999999.9999,
+				3, 5, 10, 19,
+				239835.89, 10.12500, 1.2500, 2.5000,
+				123.50, 12.50, 1,
+				'char_val__', 'varchar_val', 'text_val', N'nchar_val_', N'nvarchar_val', N'ntext_val',
+				'2023-01-01', '12:00:00', '2023-01-01 12:00:00', '2023-01-01 12:00:00',
+				'2023-01-01 12:00:00.573605', '2023-01-01 12:00:00.573605 +00:00',
+				'123e4567-e89b-12d3-a456-426614174000',
+				'<xml>test</xml>', 'sysname_val',
+				0x43434343,
+				hierarchyid::Parse('/1/1/'), CAST('variant_base' AS sql_variant),
+				NULL, NULL, NULL,
+				0, -32768, -2147483648, -9223372036854775808, 99999999999999999999999999999999999999, 0.99999999999999999999999999999999999999, -922337203685477.5808, -214748.3648, 1.7976931348623157E+308, 2.2250738585072014E-308, 3.4028234E+38, '0001-01-01', '1753-01-01 00:00:00', '0001-01-01 00:00:00', '2024-06-15 10:30:00 +14:00', '1900-01-01 00:00:00', '00:00:00', N'line1' + NCHAR(10) + N'line2' + NCHAR(9) + N'tab "q" ''s'' \ back 世界🎉', '', REPLICATE(CAST(N'x' AS NVARCHAR(MAX)), 20000), NULL, NULL, 5, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, N'x', '2023-01-01 00:00:00', 2.50,
+				0x41424344, 0x4142434445,
+				'2023-01-01 12:00:00.573605',
+				101
+		);
+	`, tableName)
+	_, err = db.ExecContext(ctx, filteredQuery)
+	require.NoError(t, err, "failed to insert filtered CDC row")
+}
+
+// updateCDCRow updates the row the CDC update case syncs, with updatedVarchar in col_varchar.
+func updateCDCRow(ctx context.Context, t *testing.T, db *sqlx.DB, tableName, updatedVarchar string) {
+	t.Helper()
+	updateRow := fmt.Sprintf(`
+		UPDATE dbo.%s SET
+			id_cursor = 100,
+			col_cursor_decimal = NULL,
+			col_bigint = 20,
+			col_decimal = 543.25,
+			col_money = 922337203685477.5807,
+			col_real = 321.0,
+			col_bit = 0,
+			col_varchar = '%[2]s',
+			col_datetime2 = '2024-07-01 15:30:00.573605',
+			col_datetimeoffset = '2024-07-01 15:30:00.573605 +00:00',
+			col_uniqueidentifier = '00000000-0000-0000-0000-000000000000',
+			col_xml = '<xml>updated</xml>',
+			col_sysname = 'updated_sysname',
+			col_int_nullable = 123,
+			col_varchar_nullable = 'nullable updated',
+			col_datetime2_nullable = '2024-07-01 15:30:00.573605',
+			col_tinyint_edge = 255,
+			col_smallint_edge = 32767,
+			col_int_edge = 2147483647,
+			col_bigint_edge = 9223372036854775807,
+			col_decimal_38_0 = -99999999999999999999999999999999999999,
+			col_decimal_38_38 = -0.99999999999999999999999999999999999999,
+			col_money_edge = 922337203685477.5807,
+			col_smallmoney_edge = 214748.3647,
+			col_float_max = -1.7976931348623157E+308,
+			col_float_tiny = -2.2250738585072014E-308,
+			col_real_max = -3.4028234E+38,
+			col_date_edge = '9999-12-31',
+			col_datetime_edge = '9999-12-31 23:59:59.997',
+			col_datetime2_edge = '9999-12-31 23:59:59.999999',
+			col_dto_edge = '2024-06-15 10:30:00 -14:00',
+			col_smalldt_edge = '2079-06-06 23:59:00',
+			col_time_edge = '23:59:59',
+			col_nvarchar_special = N'',
+			col_varchar_empty = NULL,
+			col_nvarchar_max = N'short',
+			col_bit_nullable = 1,
+			col_null_to_val = 5,
+			col_val_to_null = NULL,
+			col_null_stay = NULL,
+			col_null_bigint = 9223372036854775807,
+			col_null_decimal = -1.5,
+			col_null_float = 1.5,
+			col_null_nvarchar = N'x',
+			col_null_date = '2024-01-01',
+			col_null_datetime2 = '2024-01-01 00:00:00',
+			col_null_uniqueid = '123e4567-e89b-12d3-a456-426614174000',
+			col_val_to_null_nvarchar = NULL,
+			col_val_to_null_datetime2 = NULL,
+			col_val_to_null_decimal = NULL,
+			col_binary = 0x45464748,
+			col_varbinary = 0x46,
+			created_at = '2024-07-01 15:30:00.573605',
+			excludedColumn = 102
+		WHERE id = 1;
+	`, tableName, updatedVarchar)
+	_, err := db.ExecContext(ctx, updateRow)
+	require.NoError(t, err, "failed to update CDC row")
+}
+
+func insertTestData(ctx context.Context, t *testing.T, db *sqlx.DB, tableName, varcharVal string) {
 	t.Helper()
 	for i := 1; i <= 5; i++ {
 		query := fmt.Sprintf(`
@@ -649,7 +694,7 @@ func insertTestData(ctx context.Context, t *testing.T, db *sqlx.DB, tableName st
 				3, 5, 10, 19,
 				123.50, 10.12500, 1.2500, 2.5000,
 				123.50, 12.50, 1,
-				'char_val__', 'varchar_val', 'text_val', N'nchar_val_', N'nvarchar_val', N'ntext_val',
+				'char_val__', '%[3]s', 'text_val', N'nchar_val_', N'nvarchar_val', N'ntext_val',
 				'2023-01-01', '12:00:00', '2023-01-01 12:00:00', '2023-01-01 12:00:00',
 				'2023-01-01 12:00:00.573605', '2023-01-01 12:00:00.573605 +00:00',
 				'123e4567-e89b-12d3-a456-426614174000',
@@ -662,7 +707,7 @@ func insertTestData(ctx context.Context, t *testing.T, db *sqlx.DB, tableName st
 				'2023-01-01 12:00:00.573605',
 				100
 			);
-		`, tableName, i)
+		`, tableName, i, varcharVal)
 		_, err := db.ExecContext(ctx, query)
 		require.NoError(t, err, "Failed to insert test data row %d", i)
 	}

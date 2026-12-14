@@ -217,17 +217,13 @@ func exec(ctx context.Context, db *sqlx.DB, query string) error {
 	return err
 }
 
+// ExecuteQuery runs operation on the source. A source-wide operation (the cases below) runs
+// once; any other operation is a table operation and runs on every table in conf.Tables, in key
+// order, through ExecuteTableQuery.
 func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig, operation string) {
 	t.Helper()
 
-	dsn := buildDSN(conf.SourceBaseConfig)
-
-	db := getDB(ctx, t, dsn)
-	var err error
-
-	integrationTestTable := conf.GetTableName()
-	excludedColumns := conf.SeedExcludedColumns
-	seedCols := filterSeedColumns(t, excludedColumns)
+	db := getDB(ctx, t, buildDSN(conf.SourceBaseConfig))
 	var query string
 
 	switch operation {
@@ -239,6 +235,32 @@ func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig,
 				END FOR;
 			END`
 
+	default:
+		for _, tableKey := range conf.TableKeys(t) {
+			ExecuteTableQuery(ctx, t, conf, tableKey, operation)
+		}
+		return
+	}
+
+	require.NoError(t, exec(ctx, db, query), "Failed to execute %s operation", operation)
+}
+
+// ExecuteTableQuery runs a table operation on the one table keyed by tableKey, named with
+// conf.TableName(tableKey).
+func ExecuteTableQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig, tableKey, operation string) {
+	t.Helper()
+
+	dsn := buildDSN(conf.SourceBaseConfig)
+
+	db := getDB(ctx, t, dsn)
+	var err error
+
+	integrationTestTable := conf.TableName(tableKey)
+	excludedColumns := conf.SeedExcludedColumns
+	seedCols := filterSeedColumns(t, excludedColumns)
+	var query string
+
+	switch operation {
 	case "create":
 		query = createTableQuery(integrationTestTable, seedCols)
 		// DB2 has no CREATE TABLE IF NOT EXISTS; tolerate an existing table (SQL0601N,
@@ -260,20 +282,11 @@ func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig,
 		query = fmt.Sprintf("DELETE FROM %s", integrationTestTable)
 
 	case "add":
-		insertTestData(ctx, t, db, integrationTestTable, excludedColumns)
-		require.NoError(t, exec(ctx, db, fmt.Sprintf(`CALL SYSPROC.ADMIN_CMD('RUNSTATS ON TABLE DB2INST1.%s AND INDEXES ALL')`, integrationTestTable)),
-			"Failed to populate stats after seeding")
+		seedTable(ctx, t, db, integrationTestTable, excludedColumns, "'varchar_val'")
 		return
 
 	case "insert":
-		err = exec(ctx, db, insertRowQuery(integrationTestTable, seedCols, false,
-			map[string]string{"col_cursor": "6", "col_cursor_decimal": "6", "excludedColumn": "101"}))
-		require.NoError(t, err, "Failed to execute %s operation", operation)
-		// insert a filtered row — timestamp is before the filter threshold, so it won't be synced; its
-		// col_cursor_decimal tops every other row's yet still fits DECIMAL(20,4) once rounded through a double
-		err = exec(ctx, db, insertRowQuery(integrationTestTable, seedCols, true,
-			map[string]string{"col_cursor_decimal": "999999999999999.9999", "excludedColumn": "200"}))
-		require.NoError(t, err, "Failed to insert filtered test data row")
+		insertCDCRows(ctx, t, db, integrationTestTable, seedCols, "'varchar_val'")
 		return
 
 	case "insert_2pc":
@@ -319,12 +332,33 @@ func requireEmptyTable(ctx context.Context, t *testing.T, db *sqlx.DB, table, op
 	require.Zerof(t, rows, "%s left %d rows in %s", operation, rows, table)
 }
 
-func insertTestData(ctx context.Context, t *testing.T, db *sqlx.DB, tableName string, excludedColumns []string) {
+// seedTable seeds the table with varcharValue in col_varchar and refreshes its statistics.
+func seedTable(ctx context.Context, t *testing.T, db *sqlx.DB, tableName string, excludedColumns []string, varcharValue string) {
+	t.Helper()
+	insertTestData(ctx, t, db, tableName, excludedColumns, varcharValue)
+	require.NoError(t, exec(ctx, db, fmt.Sprintf(`CALL SYSPROC.ADMIN_CMD('RUNSTATS ON TABLE DB2INST1.%s AND INDEXES ALL')`, tableName)),
+		"Failed to populate stats after seeding")
+}
+
+// insertCDCRows inserts the row the CDC insert case syncs, with varcharValue in col_varchar, and a row the filter drops.
+func insertCDCRows(ctx context.Context, t *testing.T, db *sqlx.DB, tableName string, seedCols []seedColumn, varcharValue string) {
+	t.Helper()
+	err := exec(ctx, db, insertRowQuery(tableName, seedCols, false,
+		map[string]string{"col_cursor": "6", "col_cursor_decimal": "6", "excludedColumn": "101", "col_varchar": varcharValue}))
+	require.NoError(t, err, "Failed to execute insert operation")
+	// insert a filtered row — timestamp is before the filter threshold, so it won't be synced; its
+	// col_cursor_decimal tops every other row's yet still fits DECIMAL(20,4) once rounded through a double
+	err = exec(ctx, db, insertRowQuery(tableName, seedCols, true,
+		map[string]string{"col_cursor_decimal": "999999999999999.9999", "excludedColumn": "200"}))
+	require.NoError(t, err, "Failed to insert filtered test data row")
+}
+
+func insertTestData(ctx context.Context, t *testing.T, db *sqlx.DB, tableName string, excludedColumns []string, varcharValue string) {
 	t.Helper()
 
 	seedCols := filterSeedColumns(t, excludedColumns)
 	for i := 1; i <= 5; i++ {
-		row := map[string]string{"col_cursor": strconv.Itoa(i), "col_cursor_decimal": strconv.Itoa(i), "excludedColumn": "100"}
+		row := map[string]string{"col_cursor": strconv.Itoa(i), "col_cursor_decimal": strconv.Itoa(i), "excludedColumn": "100", "col_varchar": varcharValue}
 		require.NoError(t, exec(ctx, db, insertRowQuery(tableName, seedCols, false, row)), "Failed to insert test data")
 	}
 	// insert a filtered row — timestamp is before the filter threshold, so it won't be synced

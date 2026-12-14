@@ -27,7 +27,7 @@
       {"data_types": ["latin1"], "exclude_below": "v0.11.4", "note": "the binlog path decoded latin1 as ISO-8859-1 instead of MySQL's cp1252 until #1280, so bytes 0x80-0x9F arrived as C1 controls; below v0.7.2 latin1 also failed as invalid UTF-8, like ucs2/utf16le"},
       {"data_types": ["set"], "assert_value_from": "v0.7.2", "note": "M1: SET columns emitted the numeric bitmask on the binlog path before the fix"},
       {"data_types": ["unsigned mediumint"], "assert_value_from": "v0.9.3", "note": "unsigned MEDIUMINT was sign-extended on the binlog path before v0.9.3 (-1 where the value is 16777215)"},
-      {"data_types": ["binary(16)", "varbinary", "blob"], "exclude_below": "v0.12.2", "note": "binary columns were carried as text before binary support (#1183): non-UTF-8 bytes fail the legacy writer's gRPC marshal and the retry backoff looks like a hang"},
+      {"data_types": ["binary(16)", "varbinary", "blob", "tinyblob", "mediumblob", "longblob"], "exclude_below": "v0.12.2", "note": "binary columns were carried as text before binary support (#1183): non-UTF-8 bytes fail the legacy writer's gRPC marshal and the retry backoff looks like a hang"},
       {"data_types": ["unsigned bigint"], "exclude_below": "v0.9.0", "note": "BIGINT UNSIGNED at or above 2^63 reaches the incremental scan as a byte slice; before v0.9.0 (state v6, ReformatInt64) it cannot be converted: v0.3.11's Iceberg writer fatals on the mixed long/string batch and a candidate on an older state file retries into a hang"}
     ]
   },
@@ -54,7 +54,9 @@
     "min_baseline": "v0.3.14",
     "note": "first release carrying the driver; refine after the first sweep if early db2 images are missing from the registry",
     "rules": [
-      {"data_types": ["decfloat"], "exclude_below": "v0.7.6", "note": "older discovers type DECFLOAT number while the candidate reads it as String, so the upgraded incremental sync fatals on the mixed batch"}
+      {"data_types": ["decfloat"], "exclude_below": "v0.7.6", "note": "older discovers type DECFLOAT number while the candidate reads it as String, so the upgraded incremental sync fatals on the mixed batch"},
+      {"columns": ["col_dbclob"], "assert_value_from": "v0.7.8", "note": "go_ibm_db v0.4.5's removeNulls dropped DBCLOB's UTF-16 zero bytes but kept the buffer length, so values carried trailing NULs; #990 moved to the datazip-inc/go_ibm_db fork, which decodes UTF-16"},
+      {"columns": ["col_varchar_special"], "assert_value_from": "v0.9.1", "note": "images before v0.9.1 set no locale, so the DB2 client converted text to the C locale and wrote 0x1A for each non-Latin character; #1038 moved the runtime image to eclipse-temurin, which sets LC_ALL=en_US.UTF-8"}
     ]
   },
   "s3": {

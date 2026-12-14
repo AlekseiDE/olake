@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -32,7 +33,7 @@ func requireExpectations(t *testing.T, datatypeSchema, defaultCDCColumnsSchema m
 
 // TODO: Refactor parsing logic into a reusable utility functions
 // verifyIcebergSync verifies that data was correctly synchronized to Iceberg
-func VerifyIcebergSync(t *testing.T, tableName, icebergDB string, datatypeSchema, typeMapping map[string]string, defaultCDCColumnsSchema map[string]string, schema map[string]interface{}, opSymbol, partitionRegex, driver string, isCDC bool, excludedColumn string) {
+func VerifyIcebergSync(t *testing.T, tableName, icebergDB string, datatypeSchema, typeMapping map[string]string, defaultCDCColumnsSchema map[string]string, schema map[string]interface{}, opSymbol, partitionRegex, driver string, isCDC bool, excludedColumns []string) {
 	t.Helper()
 	requireExpectations(t, datatypeSchema, defaultCDCColumnsSchema, schema, opSymbol, driver, isCDC)
 	ctx := t.Context()
@@ -153,9 +154,9 @@ func VerifyIcebergSync(t *testing.T, tableName, icebergDB string, datatypeSchema
 
 	icebergSchema, describeRows := testutils.DescribeSchema(ctx, t, spark, fullTableName)
 
-	if excludedColumn != "" {
-		_, ok := icebergSchema[testutils.Reformat(excludedColumn)]
-		require.Falsef(t, ok, "Excluded column %q should not exist in Iceberg schema", excludedColumn)
+	for _, column := range excludedColumns {
+		_, ok := icebergSchema[testutils.Reformat(column)]
+		require.Falsef(t, ok, "Excluded column %q should not exist in Iceberg schema", column)
 	}
 
 	require.NotEmpty(t, typeMapping, "the %s suite declares no type mapping; set Test.TypeMapping", driver)
@@ -187,18 +188,20 @@ func VerifyIcebergSync(t *testing.T, tableName, icebergDB string, datatypeSchema
 		t.Log("No partitionRegex provided, skipping partition verification")
 		return
 	}
-	// Extract partition columns from describe rows
-	partitionCols := extractFirstPartitionColFromRows(describeRows)
-	require.NotEmpty(t, partitionCols, "Partition columns not found in Iceberg metadata")
+	// The table's partition spec must be the regex's: same fields, in order, each with its transform
+	expected := parseExpectedPartitionFields(t, partitionRegex)
+	actual := extractPartitionFieldsFromRows(describeRows)
+	require.NotEmpty(t, actual, "Partition fields not found in Iceberg metadata")
+	require.Equal(t, expected, actual, "Partition spec does not match the regex '%s'", partitionRegex)
+	t.Logf("Verified partition spec: %v", actual)
+}
 
-	// Parse expected partition columns from pattern like "/{col,identity}"
-	// Supports multiple entries like "/{col1,identity}" by taking the first token as the source column
-	clean := strings.TrimPrefix(partitionRegex, "/{")
-	clean = strings.TrimSuffix(clean, "}")
-	toks := strings.Split(clean, ",")
-	expectedCol := strings.TrimSpace(toks[0])
-	require.Equal(t, expectedCol, partitionCols, "Partition column does not match expected '%s'", expectedCol)
-	t.Logf("Verified partition column: %s", expectedCol)
+// VerifyIcebergTablesNoDuplicates runs VerifyIcebergNoDuplicates on each named table of icebergDB.
+func VerifyIcebergTablesNoDuplicates(ctx context.Context, t *testing.T, tableNames []string, icebergDB, opSymbol string, expectedRowCountByOpType int64) {
+	t.Helper()
+	for _, tableName := range tableNames {
+		VerifyIcebergNoDuplicates(ctx, t, tableName, icebergDB, opSymbol, expectedRowCountByOpType)
+	}
 }
 
 // VerifyIcebergNoDuplicates asserts that no duplicate _olake_id values exist for the given
@@ -254,7 +257,7 @@ func VerifyIcebergNoDuplicates(ctx context.Context, t *testing.T, tableName, ice
 }
 
 // VerifyParquetSync verifies that data was correctly synchronized to Parquet files in MinIO
-func VerifyParquetSync(t *testing.T, tableName, parquetDB string, datatypeSchema, typeMapping map[string]string, defaultCDCColumnsSchema map[string]string, schema map[string]interface{}, opSymbol, driver string, isCDC bool, excludedColumn string) {
+func VerifyParquetSync(t *testing.T, tableName, parquetDB string, datatypeSchema, typeMapping map[string]string, defaultCDCColumnsSchema map[string]string, schema map[string]interface{}, opSymbol, driver string, isCDC bool, excludedColumns []string) {
 	t.Helper()
 	requireExpectations(t, datatypeSchema, defaultCDCColumnsSchema, schema, opSymbol, driver, isCDC)
 	ctx := t.Context()
@@ -358,9 +361,9 @@ func VerifyParquetSync(t *testing.T, tableName, parquetDB string, datatypeSchema
 	t.Logf("Verified Parquet synced data with respect to data synced from source[%s] found equal", driver)
 
 	parquetSchema, _ := testutils.DescribeSchema(ctx, t, spark, viewName)
-	if excludedColumn != "" {
-		_, ok := parquetSchema[testutils.Reformat(excludedColumn)]
-		require.Falsef(t, ok, "Excluded column %q should not exist in Parquet schema", excludedColumn)
+	for _, column := range excludedColumns {
+		_, ok := parquetSchema[testutils.Reformat(column)]
+		require.Falsef(t, ok, "Excluded column %q should not exist in Parquet schema", column)
 	}
 
 	require.NotEmpty(t, typeMapping, "the %s suite declares no type mapping; set Test.TypeMapping", driver)
@@ -387,48 +390,88 @@ func VerifyParquetSync(t *testing.T, tableName, parquetDB string, datatypeSchema
 	t.Logf("Verified datatypes for CDC columns in Parquet after sync")
 }
 
-// extractFirstPartitionColFromRows extracts the first partition column from DESCRIBE EXTENDED rows
-func extractFirstPartitionColFromRows(rows []types.Row) string {
-	inPartitionSection := false
+// partitionField is one field of a partition spec: the source column and its transform, spelled the way
+// a partition regex spells it (identity, year, month, day, hour, bucket[N], truncate[N]).
+type partitionField struct {
+	Column    string
+	Transform string
+}
 
+var partitionRegexEntry = regexp.MustCompile(`\{([^,]+),\s*([^}]+)\}`)
+
+// parseExpectedPartitionFields reads the fields of a partition regex such as "/{id,identity}/{ts,day}".
+func parseExpectedPartitionFields(t *testing.T, partitionRegex string) []partitionField {
+	t.Helper()
+	var fields []partitionField
+	for _, match := range partitionRegexEntry.FindAllStringSubmatch(partitionRegex, -1) {
+		fields = append(fields, partitionField{
+			Column:    strings.TrimSpace(strings.Trim(match[1], `'"`)),
+			Transform: strings.TrimSpace(strings.Trim(match[2], `'"`)),
+		})
+	}
+	require.NotEmpty(t, fields, "no {column, transform} entry in partition regex '%s'", partitionRegex)
+	return fields
+}
+
+// extractPartitionFieldsFromRows reads the partition spec from DESCRIBE TABLE rows. Spark lists a table
+// partitioned only by identity under "# Partition Information" as "column type" rows, and any other
+// table under "# Partitioning" as "Part N | transform(column)" rows.
+func extractPartitionFieldsFromRows(rows []types.Row) []partitionField {
+	var fields []partitionField
+	section := ""
 	for _, row := range rows {
 		// Convert []any -> []string
 		vals := row.Values()
-		parts := make([]string, len(vals))
+		cells := make([]string, len(vals))
 		for i, v := range vals {
-			if v == nil {
-				parts[i] = ""
-			} else {
-				parts[i] = fmt.Sprint(v) // safe string conversion
+			if v != nil {
+				cells[i] = strings.TrimSpace(fmt.Sprint(v))
 			}
 		}
-		line := strings.TrimSpace(strings.Join(parts, " "))
-		if line == "" {
+		if len(cells) == 0 || strings.Join(cells, "") == "" {
 			continue
 		}
-
-		if strings.HasPrefix(line, "# Partition Information") {
-			inPartitionSection = true
-			continue
-		}
-
-		if inPartitionSection {
-			if strings.HasPrefix(line, "# col_name") {
+		switch {
+		case strings.HasPrefix(cells[0], "# Partition Information"):
+			section = "information"
+		case strings.HasPrefix(cells[0], "# Partitioning"):
+			section = "partitioning"
+		case strings.HasPrefix(cells[0], "#"):
+			if section == "information" && cells[0] == "# col_name" {
 				continue
 			}
-
-			if strings.HasPrefix(line, "#") {
-				break
-			}
-
-			fields := strings.Fields(line)
-			if len(fields) > 0 {
-				return fields[0] // return the first partition col
-			}
+			section = ""
+		case section == "information":
+			fields = append(fields, partitionField{Column: cells[0], Transform: "identity"})
+		case section == "partitioning" && len(cells) > 1 && strings.HasPrefix(cells[0], "Part "):
+			fields = append(fields, parseSparkPartitionField(cells[1]))
 		}
 	}
+	return fields
+}
 
-	return ""
+// sparkTransformNames maps the transform names DESCRIBE prints to the regex's.
+var sparkTransformNames = map[string]string{"years": "year", "months": "month", "days": "day", "hours": "hour"}
+
+// parseSparkPartitionField reads one partition entry as DESCRIBE prints it: a bare column for identity,
+// or transform(column), bucket(N, column) and truncate(N, column).
+func parseSparkPartitionField(entry string) partitionField {
+	entry = strings.TrimSpace(entry)
+	open := strings.Index(entry, "(")
+	if open < 0 || !strings.HasSuffix(entry, ")") {
+		return partitionField{Column: entry, Transform: "identity"}
+	}
+	name := entry[:open]
+	args := strings.Split(entry[open+1:len(entry)-1], ",")
+	column := strings.TrimSpace(args[len(args)-1])
+	switch name {
+	case "bucket", "truncate":
+		return partitionField{Column: column, Transform: name + "[" + strings.TrimSpace(args[0]) + "]"}
+	}
+	if short, ok := sparkTransformNames[name]; ok {
+		name = short
+	}
+	return partitionField{Column: column, Transform: name}
 }
 
 func normalizeToTime(v interface{}) (time.Time, bool) {

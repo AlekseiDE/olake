@@ -141,7 +141,11 @@ func (th *TestHandler) discoverStreams(ctx context.Context, streams []string) er
 	if err != nil || code != 0 {
 		return fmt.Errorf("discover failed: %s\n%s", err, out)
 	}
-	if err := testutils.UpdateSelectedStreams(th.TestConfig, th.Namespace, "", "", streams, nil); err != nil {
+	selections := make([]testutils.StreamSelection, 0, len(streams))
+	for _, name := range streams {
+		selections = append(selections, testutils.StreamSelection{Name: name})
+	}
+	if err := testutils.UpdateSelectedStreams(th.TestConfig, th.Namespace, selections); err != nil {
 		return fmt.Errorf("failed to select %s: %s", strings.Join(streams, ", "), err)
 	}
 	return nil

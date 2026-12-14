@@ -10,14 +10,26 @@ import (
 	"github.com/datazip-inc/olake/tests/testutils/require"
 )
 
+// oracleDefaultTableKey is the key of the oracle suite's default table: its entry in cfg.Tables and the
+// tableKey every ExecuteQuery call names. It is a table key, not the driver name, even though the
+// value is the same.
+const oracleDefaultTableKey = "oracle"
+
 // oracleTestConfig builds the config every oracle suite shares: the source, the namespace and the stream settings.
 func oracleTestConfig(t *testing.T, opts ...testutils.TestConfigOption) *testutils.TestConfig {
 	cfg, err := testutils.NewTestConfig(t, constants.Oracle, "MYUSER", ExecuteQuery, opts...)
 	require.NoError(t, err, "failed to build the test config")
-	cfg.CursorField = "COL_CURSOR:COL_SMALLINT"
-	cfg.PartitionRegex = "/{id, identity}"
-	cfg.ColumnToExclude = "EXCLUDEDCOLUMN"
-	cfg.FilterConfig = `{
+	return cfg
+}
+
+// oracleStreamSettings are the stream settings of the driver-named table: its cursor, partition regex,
+// excluded column and filter. It builds a new value on every call, so a suite can change its own copy.
+func oracleStreamSettings() testutils.StreamSettings {
+	return testutils.StreamSettings{
+		CursorField:     "COL_CURSOR:COL_SMALLINT",
+		PartitionRegex:  "/{id, identity}",
+		ExcludedColumns: []string{"EXCLUDEDCOLUMN"},
+		FilterConfig: `{
                     "logical_operator": "And",
                     "conditions": [
                         {
@@ -31,30 +43,39 @@ func oracleTestConfig(t *testing.T, opts ...testutils.TestConfigOption) *testuti
                             "value": "2022-07-01T15:30:00.000+00:00"
                         }
                     ]
-                }`
-
-	return cfg
+                }`,
+	}
 }
 
-// oracleBaseConfig is oracleTestConfig with the integration suites' expected data.
-func oracleBaseConfig(t *testing.T, opts ...testutils.TestConfigOption) *integration.TestHandler {
-	return &integration.TestHandler{
-		TestConfig:                oracleTestConfig(t, opts...),
-		ExpectedData:              ExpectedOracleData,
-		DestinationDataTypeSchema: OracleToDestinationSchema,
-		TypeMapping:               OracleTypeMapping,
+// oracleTables lists the tables of the oracle catalog templates. Each entry is one table; add a
+// table by adding an entry here, keyed by its table key. It builds a new map on every call, because a suite assigns into
+// the handler's tables and parallel suites must not share them.
+func oracleTables() map[string]*testutils.TableSpec {
+	return map[string]*testutils.TableSpec{
+		oracleDefaultTableKey: {StreamSettings: oracleStreamSettings()},
 	}
+}
+
+// oracleBaseConfig is oracleTestConfig with its tables, which hold only their stream settings; a suite
+// that verifies rows sets their expected data.
+func oracleBaseConfig(t *testing.T, opts ...testutils.TestConfigOption) *integration.TestHandler {
+	cfg := integration.NewHandler(t, oracleTestConfig(t, opts...), oracleTables())
+	cfg.TypeMapping = OracleTypeMapping
+	return cfg
 }
 
 func TestOracleDiscover(t *testing.T) {
 	oracleBaseConfig(t).TestDiscover(t)
 }
 
-// oracleSyncConfig adds to oracleBaseConfig what the sync suites verify after the update sync.
+// oracleSyncConfig adds to oracleBaseConfig what the sync suites verify: the rows before and after the
+// update sync, and their destination types.
 func oracleSyncConfig(t *testing.T, opts ...testutils.TestConfigOption) *integration.TestHandler {
 	cfg := oracleBaseConfig(t, opts...)
-	cfg.ExpectedUpdatedData = ExpectedUpdatedOracleData
-	cfg.UpdatedDestinationDataTypeSchema = UpdatedOracleToDestinationSchema
+	cfg.Tables[oracleDefaultTableKey].ExpectedData = ExpectedOracleData
+	cfg.Tables[oracleDefaultTableKey].DestinationDataTypeSchema = OracleToDestinationSchema
+	cfg.Tables[oracleDefaultTableKey].ExpectedUpdatedData = ExpectedUpdatedOracleData
+	cfg.Tables[oracleDefaultTableKey].UpdatedDestinationDataTypeSchema = UpdatedOracleToDestinationSchema
 	return cfg
 }
 
@@ -74,7 +95,7 @@ func TestOracleDecimalSync(t *testing.T) {
 		{
 			name: "partition",
 			configure: func(cfg *integration.TestHandler) {
-				cfg.PartitionRegex = "/{col_decimal, identity}"
+				cfg.Tables[oracleDefaultTableKey].PartitionRegex = "/{col_decimal, identity}"
 			},
 		},
 		{
@@ -82,8 +103,8 @@ func TestOracleDecimalSync(t *testing.T) {
 			// ten-thousandth from a kept value
 			name: "filter_inclusive",
 			configure: func(cfg *integration.TestHandler) {
-				cfg.CursorField = "COL_CURSOR_DECIMAL:COL_SMALLINT"
-				cfg.FilterConfig = `{
+				cfg.Tables[oracleDefaultTableKey].CursorField = "COL_CURSOR_DECIMAL:COL_SMALLINT"
+				cfg.Tables[oracleDefaultTableKey].FilterConfig = `{
                     "logical_operator": "Or",
                     "conditions": [
                         {
@@ -98,7 +119,7 @@ func TestOracleDecimalSync(t *testing.T) {
                         }
                     ]
                 }`
-				cfg.ExpectedData = ExpectedFilteredOracleData
+				cfg.Tables[oracleDefaultTableKey].ExpectedData = ExpectedFilteredOracleData
 			},
 		},
 		{
@@ -106,8 +127,8 @@ func TestOracleDecimalSync(t *testing.T) {
 			// through a double
 			name: "filter_exclusive",
 			configure: func(cfg *integration.TestHandler) {
-				cfg.CursorField = "COL_CURSOR_DECIMAL:COL_SMALLINT"
-				cfg.FilterConfig = `{
+				cfg.Tables[oracleDefaultTableKey].CursorField = "COL_CURSOR_DECIMAL:COL_SMALLINT"
+				cfg.Tables[oracleDefaultTableKey].FilterConfig = `{
                     "logical_operator": "Or",
                     "conditions": [
                         {
@@ -140,7 +161,10 @@ func TestOracleDecimalSync(t *testing.T) {
 
 func TestOracle2PC(t *testing.T) {
 	t.Parallel()
-	oracleBaseConfig(t).Test2PCIntegration(t)
+	cfg := oracleBaseConfig(t)
+	cfg.Tables[oracleDefaultTableKey].ExpectedData = ExpectedOracleData
+	cfg.Tables[oracleDefaultTableKey].DestinationDataTypeSchema = OracleToDestinationSchema
+	cfg.Test2PCIntegration(t)
 }
 
 // TestOracleCompatibility pins the backward-compatibility contract: the same scenarios run on a released
@@ -150,7 +174,9 @@ func TestOracleCompatibility(t *testing.T) {
 	t.Parallel()
 	testHandler := &compatibility.TestHandler{
 		NewConfig: func(t *testing.T, version string) *testutils.TestConfig {
-			return oracleTestConfig(t, testutils.WithDriverVersion(version))
+			cfg := oracleTestConfig(t, testutils.WithDriverVersion(version))
+			cfg.Tables = map[string]*testutils.TableSpec{oracleDefaultTableKey: {StreamSettings: oracleStreamSettings()}}
+			return cfg
 		},
 		DestinationSchema: OracleToDestinationSchema,
 	}

@@ -115,6 +115,15 @@ func DropIcebergTable(t *testing.T, tableName, icebergDB string) {
 	t.Logf("Successfully dropped Iceberg table: %s", fullTableName)
 }
 
+// DropIcebergTables runs DropIcebergTable on each named table of icebergDB. A table that fails to
+// drop is logged and the others are still dropped.
+func DropIcebergTables(t *testing.T, tableNames []string, icebergDB string) {
+	t.Helper()
+	for _, tableName := range tableNames {
+		DropIcebergTable(t, tableName, icebergDB)
+	}
+}
+
 // icebergMetadataFile is the part of an Iceberg metadata.json the readers here use.
 type icebergMetadataFile struct {
 	FormatVersion   int                     `json:"format-version"`

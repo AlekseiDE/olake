@@ -22,7 +22,7 @@ func TestKafkaStreamsV1Sync(t *testing.T) {
 	for _, format := range kafkaFormats {
 		t.Run(format.name, func(t *testing.T) {
 			t.Parallel()
-			format.newTestHandler(t, testutils.WithStreamsV1()).TestSync(t)
+			format.newSyncTestHandler(t, testutils.WithStreamsV1()).TestSync(t)
 		})
 	}
 }

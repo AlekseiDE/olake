@@ -114,7 +114,7 @@ func syncCasesForDriver(driver, kind string) []syncCase {
 	}
 }
 
-// prepareSourceTable seeds the side's source table and builds its catalog before the first stateless
+// prepareSourceTable seeds the side's source tables and builds its catalog before the first stateless
 // sync. The catalog is what the baseline's discover writes for the seeded table, because a pipeline
 // upgrades on the streams.json its older build discovered, never on one this build would write.
 func prepareSourceTable(
@@ -125,8 +125,9 @@ func prepareSourceTable(
 	policies *assertionPolicies,
 ) {
 	ctx := t.Context()
-	table := cfg.GetTableName()
-	t.Logf("compatibility side %q: source table %s", cfg.Suite, table)
+	tableKeys := sideTableKeys(cfg)
+	tables := cfg.TableNames()
+	t.Logf("compatibility side %q: source tables %v", cfg.Suite, tables)
 
 	// The driver's own ExecuteQuery reads this, so a column a rule excluded for this baseline
 	// never reaches the seed DDL or DML.
@@ -146,10 +147,14 @@ func prepareSourceTable(
 
 	// Stream selection on the discovered catalog. No filter and no column selection: this
 	// suite compares what a sync produces, and either would only narrow both sides equally.
-	require.NoError(t, testutils.UpdateSelectedStreams(cfg, cfg.Namespace, cfg.PartitionRegex, "", []string{table}, policies.seedExcluded),
-		"failed to select the compatibility stream")
+	selections := make([]testutils.StreamSelection, 0, len(tableKeys))
+	for _, key := range tableKeys {
+		settings := cfg.Tables[key].StreamSettings
+		selections = append(selections, testutils.StreamSelection{Name: cfg.TableName(key), StreamSettings: testutils.StreamSettings{PartitionRegex: settings.PartitionRegex, ExcludedColumns: policies.seedExcluded}})
+	}
+	require.NoError(t, testutils.UpdateSelectedStreams(cfg, cfg.Namespace, selections), "failed to select the compatibility streams")
 	if v.kind == syncModeIncremental {
-		require.NoError(t, setIncrementalMode(cfg, table), "failed to patch streams.json for incremental")
+		require.NoError(t, setIncrementalMode(cfg), "failed to patch streams.json for incremental")
 	}
 	logSelectedStreams(t, cfg)
 
@@ -159,7 +164,7 @@ func prepareSourceTable(
 
 	// Whatever a previous invocation of this same test name left behind, cleared up front; the
 	// scenarios themselves never clear, so the candidate binary meets the table the baseline made.
-	clearDestination(t, group, cfg.DestinationDB, table)
+	clearDestination(t, group, cfg.DestinationDB, tables)
 }
 
 // discoverCatalog regenerates the side's streams.json by running discover on the side's current
@@ -208,9 +213,10 @@ func logSelectedStreams(t *testing.T, cfg *testutils.TestConfig) {
 	t.Logf("compatibility side %q: selected_streams from discover on %s: %s", cfg.Suite, cfg.GetDriverImage(), selected)
 }
 
-// discoveredDestinationDB returns the namespace the side's seeded table writes to, as named by the
-// destination_database the baseline's discover wrote for its stream. The stream is matched ignoring
-// case, since a driver whose source upper-cases identifiers discovers the table in upper case.
+// discoveredDestinationDB returns the namespace the side's seeded tables write to, as named by the
+// destination_database the baseline's discover wrote for their streams. Every table's stream must
+// name the same one. A stream is matched ignoring case, since a driver whose source upper-cases
+// identifiers discovers the table in upper case.
 func discoveredDestinationDB(cfg *testutils.TestConfig) (string, error) {
 	raw, err := os.ReadFile(cfg.GetFilePath("streams.json"))
 	if err != nil {
@@ -221,18 +227,31 @@ func discoveredDestinationDB(cfg *testutils.TestConfig) (string, error) {
 		return "", err
 	}
 	entries, _ := doc["streams"].([]any)
-	for _, entry := range entries {
-		wrapper, _ := entry.(map[string]any)
-		stream, _ := wrapper["stream"].(map[string]any)
-		name, _ := stream["name"].(string)
-		if !strings.EqualFold(name, cfg.GetTableName()) || stream["namespace"] != cfg.Namespace {
-			continue
+	destinationDB := ""
+	for _, key := range sideTableKeys(cfg) {
+		table := cfg.TableName(key)
+		found := ""
+		for _, entry := range entries {
+			wrapper, _ := entry.(map[string]any)
+			stream, _ := wrapper["stream"].(map[string]any)
+			name, _ := stream["name"].(string)
+			if !strings.EqualFold(name, table) || stream["namespace"] != cfg.Namespace {
+				continue
+			}
+			if db, _ := stream["destination_database"].(string); db != "" {
+				found = strings.ReplaceAll(db, ":", "_")
+				break
+			}
 		}
-		if destinationDB, _ := stream["destination_database"].(string); destinationDB != "" {
-			return strings.ReplaceAll(destinationDB, ":", "_"), nil
+		if found == "" {
+			return "", fmt.Errorf("stream %s.%s has no destination_database in the discovered catalog", cfg.Namespace, table)
 		}
+		if destinationDB != "" && found != destinationDB {
+			return "", fmt.Errorf("stream %s.%s writes to %s, another table of the side to %s", cfg.Namespace, table, found, destinationDB)
+		}
+		destinationDB = found
 	}
-	return "", fmt.Errorf("stream %s.%s has no destination_database in the discovered catalog", cfg.Namespace, cfg.GetTableName())
+	return destinationDB, nil
 }
 
 func newOutputComparisonCheckpoint() *outputComparisonCheckpoint {
@@ -313,7 +332,9 @@ func runSync(
 	// to read together (CANNOT_MERGE_SCHEMAS; F2 in docs/backward-compatibility.md) -- so a
 	// parquet sync mode holds, and compares, only its last case's files.
 	if group.destination == "parquet" {
-		require.NoErrorf(t, testutils.DeleteParquetFiles(t, cfg.DestinationDB, cfg.GetTableName()), "failed to clear parquet files before %q", syncCase.operation)
+		for _, table := range cfg.TableNames() {
+			require.NoErrorf(t, testutils.DeleteParquetFiles(t, cfg.DestinationDB, table), "failed to clear parquet files of %s before %q", table, syncCase.operation)
+		}
 	}
 
 	t.Logf("running %s sync on image %s", testutils.Ternary(syncCase.useState, "stateful", "stateless").(string), cfg.GetDriverImage())
@@ -324,42 +345,50 @@ func runSync(
 	}
 }
 
-// setIncrementalMode patches the catalog's stream to incremental with the driver's cursor, the
-// same edit TestSync's incremental scenarios make.
-func setIncrementalMode(cfg *testutils.TestConfig, table string) error {
-	streamName := testutils.NormalizeStreamName(cfg.Driver, table)
+// setIncrementalMode patches every table's stream in the catalog to incremental with that table's
+// cursor (cfg.Tables[key].CursorField), the same edit TestSync's incremental scenarios make.
+func setIncrementalMode(cfg *testutils.TestConfig) error {
 	return testutils.EditJSONFile(cfg.GetFilePath("streams.json"), func(doc map[string]interface{}) error {
 		entries, _ := doc["streams"].([]interface{})
-		for _, raw := range entries {
-			wrapper, ok := raw.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			stream, ok := wrapper["stream"].(map[string]interface{})
-			if !ok {
-				continue
-			}
-			if stream["name"] == streamName && stream["namespace"] == cfg.Namespace {
-				stream["sync_mode"] = "incremental"
-				if cfg.CursorField != "" {
-					stream["cursor_field"] = cfg.CursorField
+		for _, key := range sideTableKeys(cfg) {
+			streamName := testutils.NormalizeStreamName(cfg.Driver, cfg.TableName(key))
+			cursorField := cfg.Tables[key].CursorField
+			found := false
+			for _, raw := range entries {
+				wrapper, ok := raw.(map[string]interface{})
+				if !ok {
+					continue
 				}
-				return nil
+				stream, ok := wrapper["stream"].(map[string]interface{})
+				if !ok {
+					continue
+				}
+				if stream["name"] == streamName && stream["namespace"] == cfg.Namespace {
+					stream["sync_mode"] = "incremental"
+					if cursorField != "" {
+						stream["cursor_field"] = cursorField
+					}
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("stream %s.%s not found in streams.json", cfg.Namespace, streamName)
 			}
 		}
-		return fmt.Errorf("stream %s.%s not found in streams.json", cfg.Namespace, streamName)
+		return nil
 	})
 }
 
 // clearDestination drops whatever a previous invocation of this test name left at the sync mode's
 // destination; missing tables and empty prefixes are simply nothing to clear.
-func clearDestination(t *testing.T, group compatibilityGroup, db, table string) {
+func clearDestination(t *testing.T, group compatibilityGroup, db string, tables []string) {
 	switch group.destination {
 	case "iceberg":
-		testutils.DropIcebergTable(t, table, db)
+		testutils.DropIcebergTables(t, tables, db)
 	case "parquet":
-		if err := testutils.DeleteParquetTable(t, db, table); err != nil {
-			t.Logf("could not clear parquet files at %s/%s (likely absent): %s", db, table, err)
+		if err := testutils.DeleteParquetTables(t, db, tables); err != nil {
+			t.Logf("could not clear parquet files under %s (likely absent): %s", db, err)
 		}
 	}
 }

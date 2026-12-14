@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/datazip-inc/olake/drivers/mongodb/internal/mongodbtest"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils/testutils/testhandler"
 )
@@ -27,7 +28,7 @@ func TestMongoGetStreamNames(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			config := testConfig(testhandler.New(t))
+			config := testConfig(testhandler.New(t), mongodbtest.Source)
 			m := &Mongo{config: config}
 			require.NoError(t, m.Setup(t.Context()))
 			t.Cleanup(func() { _ = m.Close(context.Background()) })

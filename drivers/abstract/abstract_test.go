@@ -374,7 +374,9 @@ func TestDiscover(t *testing.T) {
 	testCases := []struct {
 		name               string
 		skipSchema         bool
+		streamNames        []types.StreamID
 		streamNamesErr     error
+		schemaErr          error
 		expectedNilStreams bool
 		expectedErr        bool
 		expectedCategory   errs.Category
@@ -407,11 +409,20 @@ func TestDiscover(t *testing.T) {
 			expectedCategory: errs.AuthFailed,
 			expectedCode:     "postgres.auth_failed",
 		},
+		// a ProduceSchema failure fails discover rather than dropping the stream, and keeps its cause
+		{
+			name:             "discover preserves a ProduceSchema cause",
+			streamNames:      []types.StreamID{{Namespace: "db", Name: "a"}},
+			schemaErr:        networkErr,
+			expectedErr:      true,
+			expectedCategory: errs.NetworkUnreachable,
+			expectedCode:     "connection_reset",
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			driver := NewAbstractDriver(ctx, stubDriver{typ: "postgres", streamNamesErr: tc.streamNamesErr})
+			driver := NewAbstractDriver(ctx, stubDriver{typ: "postgres", streamNames: tc.streamNames, streamNamesErr: tc.streamNamesErr, schemaErr: tc.schemaErr})
 			streams, err := driver.Discover(ctx, 0, tc.skipSchema)
 
 			if tc.expectedErr {
@@ -436,7 +447,9 @@ func TestDiscover(t *testing.T) {
 type stubDriver struct {
 	typ            string
 	cdcSupported   bool
+	streamNames    []types.StreamID
 	streamNamesErr error
+	schemaErr      error
 }
 
 func (s stubDriver) GetConfigRef() Config { return nil }
@@ -449,9 +462,12 @@ func (s stubDriver) SetupState(*types.State) {}
 func (s stubDriver) MaxConnections() int     { return 0 }
 func (s stubDriver) MaxRetries() int         { return 0 }
 func (s stubDriver) GetStreamNames(context.Context) ([]types.StreamID, error) {
-	return nil, s.streamNamesErr
+	return s.streamNames, s.streamNamesErr
 }
 func (s stubDriver) ProduceSchema(context.Context, types.StreamID) (*types.Stream, error) {
+	if s.schemaErr != nil {
+		return nil, s.schemaErr
+	}
 	return &types.Stream{}, nil
 }
 func (s stubDriver) GetOrSplitChunks(context.Context, *destination.WriterPool, types.StreamInterface) (*types.Set[types.Chunk], error) {

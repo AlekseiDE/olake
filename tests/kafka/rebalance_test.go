@@ -13,7 +13,6 @@ import (
 // still hold every message exactly once.
 func testRebalance(t *testing.T, cfg *integration.TestHandler) {
 	ctx := t.Context()
-	testTable := cfg.GetTableName()
 
 	t.Run("Sync", func(t *testing.T) {
 		// 1. Query on test table
@@ -25,16 +24,18 @@ func testRebalance(t *testing.T, cfg *integration.TestHandler) {
 		if err := cfg.IsolateDestinationDB(); err != nil {
 			t.Fatalf("failed to isolate the destination database in the catalog: %s", err)
 		}
-		if err := testutils.UpdateSelectedStreams(cfg.TestConfig, cfg.Namespace, cfg.PartitionRegex, cfg.FilterConfig, []string{testTable}, []string{cfg.ColumnToExclude}); err != nil {
+		// SelectAllTables calls testutils.UpdateSelectedStreams with every table's settings (partition
+		// regex, filter config, excluded columns) as the harness resolves them.
+		if err := cfg.SelectAllTables(); err != nil {
 			t.Fatalf("failed to enable normalization and partition regex in the catalog: %s", err)
 		}
 		t.Logf("Enabled normalization and added partition regex in %s", cfg.Catalog())
 
 		// 3. Run the recovery test against the legacy Iceberg writer
-		recoverFn := func(ctx context.Context, t *testing.T, testTable string) error {
-			return rebalanceRecovery(ctx, t, cfg, testTable)
+		recoverFn := func(ctx context.Context, t *testing.T) error {
+			return rebalanceRecovery(ctx, t, cfg, cfg.TableNames())
 		}
-		if err := cfg.IcebergWriter(ctx, t, testTable, false, recoverFn); err != nil {
+		if err := cfg.IcebergWriter(ctx, t, false, recoverFn); err != nil {
 			t.Fatalf("Kafka rebalance test failed: %v", err)
 		}
 
@@ -46,10 +47,10 @@ func testRebalance(t *testing.T, cfg *integration.TestHandler) {
 
 // rebalanceRecovery syncs the bulk topic across a rebalance and asserts the destination holds each
 // message once: a consumer that resumes from the wrong offset shows up here as duplicates.
-func rebalanceRecovery(ctx context.Context, t *testing.T, cfg *integration.TestHandler, testTable string) error {
+func rebalanceRecovery(ctx context.Context, t *testing.T, cfg *integration.TestHandler, testTables []string) error {
 	t.Log("Starting Kafka rebalance recovery test")
 
-	testutils.DropIcebergTable(t, testTable, cfg.TestConfig.DestinationDB)
+	testutils.DropIcebergTables(t, testTables, cfg.DestinationDB)
 
 	rebalanceTestCases := []struct {
 		name      string
@@ -71,12 +72,12 @@ func rebalanceRecovery(ctx context.Context, t *testing.T, cfg *integration.TestH
 		})
 	}
 
-	integration.VerifyIcebergNoDuplicates(ctx, t, testTable, cfg.TestConfig.DestinationDB, "c", rebalanceBulkMessageCount)
+	integration.VerifyIcebergTablesNoDuplicates(ctx, t, testTables, cfg.DestinationDB, "c", rebalanceBulkMessageCount)
 
 	t.Log("Kafka rebalance recovery test completed successfully")
 
-	testutils.DropIcebergTable(t, testTable, cfg.TestConfig.DestinationDB)
-	t.Logf("Dropped Iceberg table: %s", testTable)
+	testutils.DropIcebergTables(t, testTables, cfg.DestinationDB)
+	t.Logf("Dropped Iceberg tables: %v", testTables)
 
 	return nil
 }

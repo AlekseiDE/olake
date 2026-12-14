@@ -1,1 +1,15 @@
-{"selected_streams":{"s3":[{"partition_regex":"","stream_name":"test_table_olake_${suite}","sync_mode":"incremental","cursor_field":"_last_modified_time"}]}}
+{
+    "${namespace:-s3}": [
+        {
+            "partition_regex": "${partition_regex:-}",
+            "stream_name": "test_table_olake_${table}_${suite}",
+            "sync_mode": "${sync_mode:-incremental}",
+            "cursor_field": "${cursor_field:-_last_modified_time}",
+            "filter_config": "${filter_config}",
+            "normalization": "${normalization}",
+            "update_type": "${update_type}",
+            "append_mode": "${append_mode}",
+            "dedup_keys": "${dedup_keys}"
+        }
+    ]
+}

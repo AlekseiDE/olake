@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/datazip-inc/olake/drivers/abstract"
+	"github.com/datazip-inc/olake/drivers/mongodb/internal/mongodbtest"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils/testutils"
 	"github.com/datazip-inc/olake/utils/testutils/testhandler"
@@ -21,7 +22,7 @@ import (
 
 const (
 	// an insert event token whose _id is a long above the int32 range, and its type bits
-	longIDTokenData    = "826AFECC2C00000B832B042C0100296E5A1004E70BAF1BFE604A458CA395D58242B1BC463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002F0411677236000004" //nolint:gosec // false positive: a change stream resume token, not a credential
+	longIDTokenData    = "826AFECC2C00000B832B042C0100296E5A1004E70BAF1BFE604A458CA395D58242B1BC463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002F0411677236000004"
 	changeStreamTestNS = "app.orders"
 )
 
@@ -573,7 +574,7 @@ func TestMongoStreamChanges(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// Every case writes the same document to the same collection, so a change leaking between databases shows in got.
 			t.Parallel()
-			config := testConfig(testhandler.New(t))
+			config := testConfig(testhandler.New(t), mongodbtest.Source)
 			m := &Mongo{config: config}
 			require.NoError(t, m.Setup(t.Context()))
 			t.Cleanup(func() { _ = m.Close(context.Background()) })

@@ -37,9 +37,18 @@ func TestKafka2PCMultiTopicReaders(t *testing.T) {
 	ctx := t.Context()
 	cfg := kafkaJSONBaseConfig(t)
 
-	topics := make([]string, len(multiTopicPartitions))
-	for i := range multiTopicPartitions {
-		topics[i] = testutils.Combine(cfg.GetTableName(), "mt", fmt.Sprint(i))
+	// every table gets its own topics, one per entry of multiTopicPartitions, each a copy of that
+	// table's stream
+	var topics []string
+	partitionsOf := map[string]int32{} // topic -> its partition count
+	templateOf := map[string]string{}  // topic -> the table whose stream it copies
+	for _, table := range cfg.TableNames() {
+		for i, partitions := range multiTopicPartitions {
+			topic := testutils.Combine(table, "mt", fmt.Sprint(i))
+			topics = append(topics, topic)
+			partitionsOf[topic] = partitions
+			templateOf[topic] = table
+		}
 	}
 	consumerGroup := suiteConsumerGroup(t, cfg.TestConfig)
 
@@ -49,28 +58,24 @@ func TestKafka2PCMultiTopicReaders(t *testing.T) {
 	admin := kadm.NewClient(client)
 
 	// fresh topics, no committed offsets left from an earlier run, fresh tables
-	for i, topic := range topics {
+	for _, topic := range topics {
 		deleteKafkaTopic(ctx, t, client, topic)
-		res, err := admin.CreateTopics(ctx, multiTopicPartitions[i], 1, nil, topic)
+		res, err := admin.CreateTopics(ctx, partitionsOf[topic], 1, nil, topic)
 		require.NoError(t, err, "failed to create topic %s", topic)
 		require.NoError(t, res.Error(), "failed to create topic %s", topic)
 	}
 	_, _ = admin.DeleteGroups(ctx, consumerGroup)
 	require.NoError(t, cfg.IsolateDestinationDB(), "failed to isolate the destination database in the catalog")
 	require.NoError(t, cfg.Catalog().Edit(func(doc map[string]interface{}) error {
-		return selectTopics(doc, cfg.Namespace, cfg.GetTableName(), topics)
+		return selectTopics(doc, cfg.Namespace, topics, templateOf)
 	}), "failed to select the topics in the catalog")
-	for _, topic := range topics {
-		testutils.DropIcebergTable(t, topic, cfg.DestinationDB)
-	}
+	testutils.DropIcebergTables(t, topics, cfg.DestinationDB)
 	defer func() {
 		if testutils.KeepTestData() {
 			return
 		}
-		for _, topic := range topics {
-			testutils.DropIcebergTable(t, topic, cfg.DestinationDB)
-			deleteKafkaTopic(context.WithoutCancel(ctx), t, client, topic)
-		}
+		testutils.DropIcebergTables(t, topics, cfg.DestinationDB)
+		deleteKafkaTopics(context.WithoutCancel(ctx), t, client, topics)
 	}()
 
 	// produced[topic][partition] is how many messages that partition holds, its next offset
@@ -82,8 +87,8 @@ func TestKafka2PCMultiTopicReaders(t *testing.T) {
 	}
 	for run := 1; run <= multiTopicSyncs; run++ {
 		t.Run(fmt.Sprintf("sync %d", run), func(t *testing.T) {
-			for i, topic := range topics {
-				for partition := range multiTopicPartitions[i] {
+			for _, topic := range topics {
+				for partition := range partitionsOf[topic] {
 					// a different count per partition and per sync, so offsets differ between partitions
 					for range run + int(partition) {
 						n := produced[topic][partition]
@@ -99,9 +104,9 @@ func TestKafka2PCMultiTopicReaders(t *testing.T) {
 			brokerOffsets, err := admin.FetchOffsets(ctx, consumerGroup)
 			require.NoError(t, err, "failed to fetch the committed offsets of %s", consumerGroup)
 			require.NoError(t, brokerOffsets.Error(), "failed to fetch the committed offsets of %s", consumerGroup)
-			for i, topic := range topics {
+			for _, topic := range topics {
 				destinationOffsets := olake2PCOffsets(ctx, t, cfg, topic)
-				for partition := range multiTopicPartitions[i] {
+				for partition := range partitionsOf[topic] {
 					key := fmt.Sprintf("partition_%d", partition)
 					committed, ok := brokerOffsets.Lookup(topic, partition)
 					require.Truef(t, ok, "the broker has no committed offset for %s:%d", topic, partition)
@@ -124,17 +129,17 @@ func TestKafka2PCMultiTopicReaders(t *testing.T) {
 	}
 }
 
-// selectTopics replaces the catalog's streams with one per topic, each a copy of the template
-// stream, and selects them all.
-func selectTopics(doc map[string]interface{}, namespace, templateStream string, topics []string) error {
-	stream := testutils.AvailableStreamEntry(doc, namespace, templateStream)
-	selected := testutils.SelectedStreamEntry(doc, namespace, templateStream)
-	if stream == nil || selected == nil {
-		return fmt.Errorf("template stream %s not found in the catalog", templateStream)
-	}
+// selectTopics replaces the catalog's streams with one per topic, each a copy of the stream of the
+// table templateOf names for it, and selects them all.
+func selectTopics(doc map[string]interface{}, namespace string, topics []string, templateOf map[string]string) error {
 	streams := make([]interface{}, 0, len(topics))
 	selectedStreams := make([]interface{}, 0, len(topics))
 	for _, topic := range topics {
+		stream := testutils.AvailableStreamEntry(doc, namespace, templateOf[topic])
+		selected := testutils.SelectedStreamEntry(doc, namespace, templateOf[topic])
+		if stream == nil || selected == nil {
+			return fmt.Errorf("template stream %s of topic %s not found in the catalog", templateOf[topic], topic)
+		}
 		topicStream := maps.Clone(stream)
 		topicStream["name"] = topic
 		topicStream["destination_table"] = topic

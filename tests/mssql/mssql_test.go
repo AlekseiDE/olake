@@ -10,15 +10,28 @@ import (
 	"github.com/datazip-inc/olake/tests/testutils/require"
 )
 
+// mssqlDefaultTableKey is the key of the mssql suite's default table: its entry in cfg.Tables and the
+// tableKey every ExecuteQuery call names. It is a table key, not the driver name, even though the
+// value is the same.
+const mssqlDefaultTableKey = "mssql"
+
 // mssqlTestConfig builds the config every mssql suite shares: the source, the namespace and the stream settings.
 func mssqlTestConfig(t *testing.T, opts ...testutils.TestConfigOption) *testutils.TestConfig {
 	cfg, err := testutils.NewTestConfig(t, constants.MSSQL, "dbo", ExecuteQuery, opts...)
 	require.NoError(t, err, "failed to build the test config")
-	cfg.ColumnToExclude = "excludedColumn"
 	cfg.SkipSchemaEvolution = true
-	cfg.CursorField = "id_cursor:col_int"
-	cfg.PartitionRegex = "/{id,identity}"
-	cfg.FilterConfig = `{
+
+	return cfg
+}
+
+// mssqlStreamSettings are the stream settings of the driver-named table: its cursor, partition regex,
+// excluded column and filter. It builds a new value on every call, so a suite can change its own copy.
+func mssqlStreamSettings() testutils.StreamSettings {
+	return testutils.StreamSettings{
+		CursorField:     "id_cursor:col_int",
+		PartitionRegex:  "/{id,identity}",
+		ExcludedColumns: []string{"excludedColumn"},
+		FilterConfig: `{
                     "logical_operator": "And",
                     "conditions": [
                         {
@@ -32,31 +45,40 @@ func mssqlTestConfig(t *testing.T, opts ...testutils.TestConfigOption) *testutil
                             "value": "2022-07-01T15:30:00.000+00:00"
                         }
                     ]
-                }`
-
-	return cfg
+                }`,
+	}
 }
 
-// mssqlBaseConfig is mssqlTestConfig with the integration suites' expected data.
-func mssqlBaseConfig(t *testing.T, opts ...testutils.TestConfigOption) *integration.TestHandler {
-	return &integration.TestHandler{
-		TestConfig:                mssqlTestConfig(t, opts...),
-		ExpectedData:              ExpectedMSSQLData,
-		DestinationDataTypeSchema: MSSQLToDestinationSchema,
-		TypeMapping:               MSSQLTypeMapping,
-		DefaultCDCColumnsSchema:   ExpectedMSSQLDefaultCDCColumnsSchema,
+// mssqlTables lists the tables of the mssql catalog templates. Each entry is one table; add a
+// table by adding an entry here, keyed by its table key. It builds a new map on every call, because a suite assigns into
+// the handler's tables and parallel suites must not share them.
+func mssqlTables() map[string]*testutils.TableSpec {
+	return map[string]*testutils.TableSpec{
+		mssqlDefaultTableKey: {StreamSettings: mssqlStreamSettings()},
 	}
+}
+
+// mssqlBaseConfig is mssqlTestConfig with its tables, which hold only their stream settings; a suite
+// that verifies rows sets their expected data.
+func mssqlBaseConfig(t *testing.T, opts ...testutils.TestConfigOption) *integration.TestHandler {
+	cfg := integration.NewHandler(t, mssqlTestConfig(t, opts...), mssqlTables())
+	cfg.TypeMapping = MSSQLTypeMapping
+	cfg.DefaultCDCColumnsSchema = ExpectedMSSQLDefaultCDCColumnsSchema
+	return cfg
 }
 
 func TestMSSQLDiscover(t *testing.T) {
 	mssqlBaseConfig(t).TestDiscover(t)
 }
 
-// mssqlSyncConfig adds to mssqlBaseConfig what the sync suites verify after the update sync.
+// mssqlSyncConfig adds to mssqlBaseConfig what the sync suites verify: the rows before and after the
+// update sync, and their destination types.
 func mssqlSyncConfig(t *testing.T, opts ...testutils.TestConfigOption) *integration.TestHandler {
 	cfg := mssqlBaseConfig(t, opts...)
-	cfg.ExpectedUpdatedData = ExpectedUpdatedMSSQLData
-	cfg.UpdatedDestinationDataTypeSchema = MSSQLToDestinationSchema
+	cfg.Tables[mssqlDefaultTableKey].ExpectedData = ExpectedMSSQLData
+	cfg.Tables[mssqlDefaultTableKey].DestinationDataTypeSchema = MSSQLToDestinationSchema
+	cfg.Tables[mssqlDefaultTableKey].ExpectedUpdatedData = ExpectedUpdatedMSSQLData
+	cfg.Tables[mssqlDefaultTableKey].UpdatedDestinationDataTypeSchema = MSSQLToDestinationSchema
 	return cfg
 }
 
@@ -76,7 +98,7 @@ func TestMSSQLDecimalSync(t *testing.T) {
 		{
 			name: "partition",
 			configure: func(cfg *integration.TestHandler) {
-				cfg.PartitionRegex = "/{col_decimal,identity}"
+				cfg.Tables[mssqlDefaultTableKey].PartitionRegex = "/{col_decimal,identity}"
 			},
 		},
 		{
@@ -84,8 +106,8 @@ func TestMSSQLDecimalSync(t *testing.T) {
 			// ten-thousandth below the filtered value
 			name: "filter_inclusive",
 			configure: func(cfg *integration.TestHandler) {
-				cfg.CursorField = "col_cursor_decimal:id_cursor"
-				cfg.FilterConfig = `{
+				cfg.Tables[mssqlDefaultTableKey].CursorField = "col_cursor_decimal:id_cursor"
+				cfg.Tables[mssqlDefaultTableKey].FilterConfig = `{
                     "logical_operator": "Or",
                     "conditions": [
                         {
@@ -100,7 +122,7 @@ func TestMSSQLDecimalSync(t *testing.T) {
                         }
                     ]
                 }`
-				cfg.ExpectedData = ExpectedFilteredMSSQLData()
+				cfg.Tables[mssqlDefaultTableKey].ExpectedData = ExpectedFilteredMSSQLData()
 			},
 		},
 		{
@@ -108,8 +130,8 @@ func TestMSSQLDecimalSync(t *testing.T) {
 			// through a double
 			name: "filter_exclusive",
 			configure: func(cfg *integration.TestHandler) {
-				cfg.CursorField = "col_cursor_decimal:id_cursor"
-				cfg.FilterConfig = `{
+				cfg.Tables[mssqlDefaultTableKey].CursorField = "col_cursor_decimal:id_cursor"
+				cfg.Tables[mssqlDefaultTableKey].FilterConfig = `{
                     "logical_operator": "Or",
                     "conditions": [
                         {
@@ -142,7 +164,10 @@ func TestMSSQLDecimalSync(t *testing.T) {
 
 func TestMSSQL2PC(t *testing.T) {
 	t.Parallel()
-	mssqlBaseConfig(t).Test2PCIntegration(t)
+	cfg := mssqlBaseConfig(t)
+	cfg.Tables[mssqlDefaultTableKey].ExpectedData = ExpectedMSSQLData
+	cfg.Tables[mssqlDefaultTableKey].DestinationDataTypeSchema = MSSQLToDestinationSchema
+	cfg.Test2PCIntegration(t)
 }
 
 // TestMSSQLCompatibility pins the backward-compatibility contract: the same scenarios run on a released
@@ -153,7 +178,9 @@ func TestMSSQLCompatibility(t *testing.T) {
 
 	testHandler := &compatibility.TestHandler{
 		NewConfig: func(t *testing.T, version string) *testutils.TestConfig {
-			return mssqlTestConfig(t, testutils.WithDriverVersion(version))
+			cfg := mssqlTestConfig(t, testutils.WithDriverVersion(version))
+			cfg.Tables = map[string]*testutils.TableSpec{mssqlDefaultTableKey: {StreamSettings: mssqlStreamSettings()}}
+			return cfg
 		},
 		DestinationSchema: MSSQLToDestinationSchema,
 		CDCColumnsSchema:  ExpectedMSSQLDefaultCDCColumnsSchema,

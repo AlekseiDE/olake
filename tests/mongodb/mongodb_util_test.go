@@ -51,6 +51,9 @@ var (
 // performance.TestHandler config and the perf operations below.
 var performanceCDCStreams = []string{"tweets_cdc"}
 
+// ExecuteQuery runs operation on the source. A source-wide operation (the cases below) runs
+// once; any other operation is a table operation and runs on every table in conf.Tables, in key
+// order, through ExecuteTableQuery.
 func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig, operation string) {
 	t.Helper()
 
@@ -72,186 +75,11 @@ func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig,
 			t.Logf("warning: failed to disconnect from MongoDB: %v", err)
 		}
 	}()
-
-	integrationTestCollection := conf.GetTableName()
 	db := client.Database(config.String("database"))
-	collection := db.Collection(integrationTestCollection)
 
 	switch operation {
-	case "create":
-		// Create collection by inserting a dummy document and then deleting it
-		dummyDoc := bson.M{"_dummy": "create_collection"}
-		_, err := collection.InsertOne(ctx, dummyDoc)
-		require.NoError(t, err, "Failed to create collection")
-		_, err = collection.DeleteOne(ctx, bson.M{"_dummy": "create_collection"})
-		require.NoError(t, err, "Failed to clean up dummy document")
-
-	case "drop":
-		err := collection.Drop(ctx)
-		require.NoError(t, err, "Failed to drop collection")
-
 	case "drop-all":
 		require.NoError(t, db.Drop(ctx), "Failed to drop database")
-
-	case "clean":
-		_, err := collection.DeleteMany(ctx, bson.M{})
-		require.NoError(t, err, "Failed to clean collection")
-
-	case "add":
-		insertTestData(ctx, t, collection)
-		return
-
-	case "add_mixed_id_mostly_objectid", "add_mixed_id_mostly_integer":
-		mixedCase, _ := mixedIDCaseBySeedOp(operation)
-		insertMixedIDData(ctx, t, collection, mixedCase.docs())
-		return
-
-	case "insert":
-		// Insert the same data as the add operation
-		doc := bson.M{
-			"id_bigint":             int64(123456789012345),
-			"id_int":                int32(100),
-			"id_timestamp":          time.Date(2023, 1, 1, 12, 0, 0, 0, time.UTC),
-			"id_double":             float64(123.456),
-			"id_bool":               true,
-			"id_cursor":             int32(6),
-			"created_timestamp":     primitive.Timestamp{T: uint32(1754905992), I: 1},
-			"id_nil":                nil,
-			"id_regex":              primitive.Regex{Pattern: "test.*", Options: "i"},
-			"id_nested":             nestedDoc,
-			"id_minkey":             primitive.MinKey{},
-			"id_maxkey":             primitive.MaxKey{},
-			"name_varchar":          "varchar_val",
-			"id_int32_edge":         int32(-2147483648),
-			"id_int64_edge":         int64(-9223372036854775808),
-			"id_double_max":         float64(1.7976931348623157e308),
-			"id_double_tiny":        float64(5e-324),
-			"id_double_negzero":     math.Copysign(0, -1),
-			"id_string_empty":       "",
-			"id_string_special":     "line1\nline2\ttab \"q\" 's' \\ back 世界🎉",
-			"id_string_long":        strings.Repeat("x", 100000),
-			"id_date_edge":          time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
-			"id_date_preepoch":      time.Date(1900, 1, 1, 0, 0, 0, 0, time.UTC),
-			"id_val_to_null":        int32(5),
-			"id_val_to_null_string": "x",
-			"id_val_to_null_double": float64(2.5),
-			"id_val_to_null_date":   time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC),
-			"id_null_stay":          nil,
-			"id_empty_doc":          bson.M{},
-			"id_nested_deep":        bson.M{"a": bson.M{"b": bson.M{"c": bson.M{"d": "deep"}}}},
-			"id_decimal128":         mustDecimal128("123.456"),
-			"id_binary":             primitive.Binary{Subtype: 0, Data: []byte("binary_val")},
-			"id_array":              bson.A{int32(1), int32(2), int32(3)},
-			"id_double_nan":         math.NaN(),
-			"id_double_inf":         math.Inf(1),
-			"excludedColumn":        101,
-		}
-		_, err := collection.InsertOne(ctx, doc)
-		require.NoError(t, err, "Failed to insert document")
-		// insert a filtered doc, it would be filtered out by the filter, won't be synced into the destination
-		filteredDoc := bson.M{
-			"id":             999,
-			"id_cursor":      -1,
-			"id_bigint":      int64(111111111111111),
-			"id_int":         int32(0),
-			"id_timestamp":   time.Date(2022, 6, 15, 10, 0, 0, 0, time.UTC),
-			"id_double":      float64(50.123),
-			"excludedColumn": 200,
-		}
-		_, err = collection.InsertOne(ctx, filteredDoc)
-		require.NoError(t, err, "Failed to insert filtered test data row")
-
-	case "insert_2pc":
-		doc2 := bson.M{
-			"id_bigint":             int64(123456789012345),
-			"id_int":                int32(100),
-			"id_timestamp":          time.Date(2023, 1, 1, 12, 0, 0, 0, time.UTC),
-			"id_double":             float64(123.456),
-			"id_bool":               true,
-			"id_cursor":             int32(7),
-			"created_timestamp":     primitive.Timestamp{T: uint32(1754905992), I: 1},
-			"id_nil":                nil,
-			"id_regex":              primitive.Regex{Pattern: "test.*", Options: "i"},
-			"id_nested":             nestedDoc,
-			"id_minkey":             primitive.MinKey{},
-			"id_maxkey":             primitive.MaxKey{},
-			"name_varchar":          "varchar_val",
-			"id_int32_edge":         int32(-2147483648),
-			"id_int64_edge":         int64(-9223372036854775808),
-			"id_double_max":         float64(1.7976931348623157e308),
-			"id_double_tiny":        float64(5e-324),
-			"id_double_negzero":     math.Copysign(0, -1),
-			"id_string_empty":       "",
-			"id_string_special":     "line1\nline2\ttab \"q\" 's' \\ back 世界🎉",
-			"id_string_long":        strings.Repeat("x", 100000),
-			"id_date_edge":          time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
-			"id_date_preepoch":      time.Date(1900, 1, 1, 0, 0, 0, 0, time.UTC),
-			"id_val_to_null":        int32(5),
-			"id_val_to_null_string": "x",
-			"id_val_to_null_double": float64(2.5),
-			"id_val_to_null_date":   time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC),
-			"id_null_stay":          nil,
-			"id_empty_doc":          bson.M{},
-			"id_nested_deep":        bson.M{"a": bson.M{"b": bson.M{"c": bson.M{"d": "deep"}}}},
-			"id_decimal128":         mustDecimal128("123.456"),
-			"id_binary":             primitive.Binary{Subtype: 0, Data: []byte("binary_val")},
-			"id_array":              bson.A{int32(1), int32(2), int32(3)},
-			"id_double_nan":         math.NaN(),
-			"id_double_inf":         math.Inf(1),
-		}
-		_, err2 := collection.InsertOne(ctx, doc2)
-		require.NoError(t, err2, "Failed to insert document (insert_2pc)")
-
-	case "update":
-		filter := bson.M{"id": int32(1)}
-		update := bson.M{
-			"$set": bson.M{
-				"id_bigint":             int64(987654321098765),
-				"id_int":                int64(200),
-				"id_timestamp":          time.Date(2024, 7, 1, 15, 30, 0, 0, time.UTC),
-				"id_double":             float64(202.456),
-				"id_bool":               false,
-				"id_cursor":             nil,
-				"created_timestamp":     primitive.Timestamp{T: uint32(1754905699), I: 1},
-				"id_nil":                nil,
-				"id_regex":              primitive.Regex{Pattern: "updated.*", Options: "i"},
-				"id_nested":             nestedDoc,
-				"id_minkey":             primitive.MinKey{},
-				"id_maxkey":             primitive.MaxKey{},
-				"name_varchar":          "updated varchar",
-				"id_int32_edge":         int32(2147483647),
-				"id_int64_edge":         int64(9223372036854775807),
-				"id_double_max":         float64(-1.7976931348623157e308),
-				"id_double_tiny":        float64(-5e-324),
-				"id_double_negzero":     float64(0),
-				"id_string_empty":       nil,
-				"id_string_special":     "",
-				"id_string_long":        "short",
-				"id_date_edge":          time.Date(9999, 12, 31, 23, 59, 59, 999000000, time.UTC),
-				"id_date_preepoch":      time.Date(1969, 12, 31, 23, 59, 59, 999000000, time.UTC),
-				"id_val_to_null":        nil,
-				"id_val_to_null_string": nil,
-				"id_val_to_null_double": nil,
-				"id_val_to_null_date":   nil,
-				"id_null_stay":          nil,
-				"id_empty_doc":          bson.M{"k": nil, "arr": bson.A{int32(1), int32(2)}},
-				"id_nested_deep":        bson.M{},
-				"id_decimal128":         mustDecimal128("-987.654"),
-				"id_binary":             primitive.Binary{Subtype: 0, Data: []byte("binary_upd")},
-				"id_array":              bson.A{int32(4), "five"},
-				"id_double_nan":         math.Inf(-1),
-				"id_double_inf":         math.NaN(),
-				"excludedColumn":        102,
-				"includedColumn":        int32(202),
-			},
-		}
-		_, err := collection.UpdateOne(ctx, filter, update)
-		require.NoError(t, err, "Failed to update document")
-
-	case "delete":
-		filter := bson.M{"id": 1}
-		_, err := collection.DeleteOne(ctx, filter)
-		require.NoError(t, err, "Failed to delete document")
 
 	case "setup_cdc":
 		// truncate the cdc tables
@@ -299,6 +127,120 @@ func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig,
 		})
 		require.NoError(t, err, fmt.Sprintf("failed to execute %s operation", operation), err)
 		return
+
+	default:
+		for _, tableKey := range conf.TableKeys(t) {
+			ExecuteTableQuery(ctx, t, conf, tableKey, operation)
+		}
+		return
+	}
+}
+
+// ExecuteTableQuery runs a table operation on the one table keyed by tableKey, named with
+// conf.TableName(tableKey).
+func ExecuteTableQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig, tableKey, operation string) {
+	t.Helper()
+
+	// directConnection because the replica set advertises its member as host.docker.internal,
+	// which only the driver's container resolves; the harness dials the published port directly.
+	config := conf.SourceBaseConfig
+	connStr := fmt.Sprintf(
+		"mongodb://%s:%s@%s/?authSource=%s&readPreference=%s&directConnection=true",
+		config.String("username"),
+		config.String("password"),
+		strings.Join(config.Hosts("hosts"), ","),
+		config.String("authdb"),
+		config.String("read_preference"),
+	)
+	client, err := mongo.Connect(ctx, options.Client().ApplyURI(connStr))
+	require.NoError(t, err, "failed to connect to mongodb at %s", strings.Join(config.Hosts("hosts"), ","))
+	defer func() {
+		if err := client.Disconnect(ctx); err != nil {
+			t.Logf("warning: failed to disconnect from MongoDB: %v", err)
+		}
+	}()
+
+	integrationTestCollection := conf.TableName(tableKey)
+	db := client.Database(config.String("database"))
+	collection := db.Collection(integrationTestCollection)
+
+	switch operation {
+	case "create":
+		// Create collection by inserting a dummy document and then deleting it
+		dummyDoc := bson.M{"_dummy": "create_collection"}
+		_, err := collection.InsertOne(ctx, dummyDoc)
+		require.NoError(t, err, "Failed to create collection")
+		_, err = collection.DeleteOne(ctx, bson.M{"_dummy": "create_collection"})
+		require.NoError(t, err, "Failed to clean up dummy document")
+
+	case "drop":
+		err := collection.Drop(ctx)
+		require.NoError(t, err, "Failed to drop collection")
+
+	case "clean":
+		_, err := collection.DeleteMany(ctx, bson.M{})
+		require.NoError(t, err, "Failed to clean collection")
+
+	case "add":
+		insertTestData(ctx, t, collection, "varchar_val")
+		return
+
+	case "add_mixed_id_mostly_objectid", "add_mixed_id_mostly_integer":
+		mixedCase, _ := mixedIDCaseBySeedOp(operation)
+		insertMixedIDData(ctx, t, collection, mixedCase.docs())
+		return
+
+	case "insert":
+		insertCDCDocuments(ctx, t, collection, "varchar_val")
+
+	case "insert_2pc":
+		doc2 := bson.M{
+			"id_bigint":             int64(123456789012345),
+			"id_int":                int32(100),
+			"id_timestamp":          time.Date(2023, 1, 1, 12, 0, 0, 0, time.UTC),
+			"id_double":             float64(123.456),
+			"id_bool":               true,
+			"id_cursor":             int32(7),
+			"created_timestamp":     primitive.Timestamp{T: uint32(1754905992), I: 1},
+			"id_nil":                nil,
+			"id_regex":              primitive.Regex{Pattern: "test.*", Options: "i"},
+			"id_nested":             nestedDoc,
+			"id_minkey":             primitive.MinKey{},
+			"id_maxkey":             primitive.MaxKey{},
+			"name_varchar":          "varchar_val",
+			"id_int32_edge":         int32(-2147483648),
+			"id_int64_edge":         int64(-9223372036854775808),
+			"id_double_max":         float64(1.7976931348623157e308),
+			"id_double_tiny":        float64(5e-324),
+			"id_double_negzero":     math.Copysign(0, -1),
+			"id_string_empty":       "",
+			"id_string_special":     "line1\nline2\ttab \"q\" 's' \\ back 世界🎉",
+			"id_string_long":        strings.Repeat("x", 100000),
+			"id_date_edge":          time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
+			"id_date_preepoch":      time.Date(1900, 1, 1, 0, 0, 0, 0, time.UTC),
+			"id_val_to_null":        int32(5),
+			"id_val_to_null_string": "x",
+			"id_val_to_null_double": float64(2.5),
+			"id_val_to_null_date":   time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC),
+			"id_null_stay":          nil,
+			"id_empty_doc":          bson.M{},
+			"id_nested_deep":        bson.M{"a": bson.M{"b": bson.M{"c": bson.M{"d": "deep"}}}},
+			"id_decimal128":         mustDecimal128("123.456"),
+			"id_binary":             primitive.Binary{Subtype: 0, Data: []byte("binary_val")},
+			"id_array":              bson.A{int32(1), int32(2), int32(3)},
+			"id_double_nan":         math.NaN(),
+			"id_double_inf":         math.Inf(1),
+		}
+		_, err2 := collection.InsertOne(ctx, doc2)
+		require.NoError(t, err2, "Failed to insert document (insert_2pc)")
+
+	case "update":
+		updateCDCDocument(ctx, t, collection, "updated varchar")
+
+	case "delete":
+		filter := bson.M{"id": 1}
+		_, err := collection.DeleteOne(ctx, filter)
+		require.NoError(t, err, "Failed to delete document")
 
 	case "memory_seed":
 		seedMemoryDocs(ctx, t, collection, memorySeedDocs, 20_000, normalMemoryDoc)
@@ -526,12 +468,121 @@ func seedColumnTypes() map[string][]string {
 	return types
 }
 
-func insertTestData(ctx context.Context, t *testing.T, collection *mongo.Collection) {
+// insertCDCDocuments inserts the document the CDC insert case syncs, with varcharName in name_varchar, and a document
+// the filter drops.
+func insertCDCDocuments(ctx context.Context, t *testing.T, collection *mongo.Collection, varcharName string) {
+	t.Helper()
+	// Insert the same data as the add operation
+	doc := bson.M{
+		"id_bigint":             int64(123456789012345),
+		"id_int":                int32(100),
+		"id_timestamp":          time.Date(2023, 1, 1, 12, 0, 0, 0, time.UTC),
+		"id_double":             float64(123.456),
+		"id_bool":               true,
+		"id_cursor":             int32(6),
+		"created_timestamp":     primitive.Timestamp{T: uint32(1754905992), I: 1},
+		"id_nil":                nil,
+		"id_regex":              primitive.Regex{Pattern: "test.*", Options: "i"},
+		"id_nested":             nestedDoc,
+		"id_minkey":             primitive.MinKey{},
+		"id_maxkey":             primitive.MaxKey{},
+		"name_varchar":          varcharName,
+		"id_int32_edge":         int32(-2147483648),
+		"id_int64_edge":         int64(-9223372036854775808),
+		"id_double_max":         float64(1.7976931348623157e308),
+		"id_double_tiny":        float64(5e-324),
+		"id_double_negzero":     math.Copysign(0, -1),
+		"id_string_empty":       "",
+		"id_string_special":     "line1\nline2\ttab \"q\" 's' \\ back 世界🎉",
+		"id_string_long":        strings.Repeat("x", 100000),
+		"id_date_edge":          time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
+		"id_date_preepoch":      time.Date(1900, 1, 1, 0, 0, 0, 0, time.UTC),
+		"id_val_to_null":        int32(5),
+		"id_val_to_null_string": "x",
+		"id_val_to_null_double": float64(2.5),
+		"id_val_to_null_date":   time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC),
+		"id_null_stay":          nil,
+		"id_empty_doc":          bson.M{},
+		"id_nested_deep":        bson.M{"a": bson.M{"b": bson.M{"c": bson.M{"d": "deep"}}}},
+		"id_decimal128":         mustDecimal128("123.456"),
+		"id_binary":             primitive.Binary{Subtype: 0, Data: []byte("binary_val")},
+		"id_array":              bson.A{int32(1), int32(2), int32(3)},
+		"id_double_nan":         math.NaN(),
+		"id_double_inf":         math.Inf(1),
+		"excludedColumn":        101,
+	}
+	_, err := collection.InsertOne(ctx, doc)
+	require.NoError(t, err, "Failed to insert document")
+	// insert a filtered doc, it would be filtered out by the filter, won't be synced into the destination
+	filteredDoc := bson.M{
+		"id":             999,
+		"id_cursor":      -1,
+		"id_bigint":      int64(111111111111111),
+		"id_int":         int32(0),
+		"id_timestamp":   time.Date(2022, 6, 15, 10, 0, 0, 0, time.UTC),
+		"id_double":      float64(50.123),
+		"excludedColumn": 200,
+	}
+	_, err = collection.InsertOne(ctx, filteredDoc)
+	require.NoError(t, err, "Failed to insert filtered test data row")
+}
+
+// updateCDCDocument updates the document the CDC update case syncs, with updatedName in name_varchar.
+func updateCDCDocument(ctx context.Context, t *testing.T, collection *mongo.Collection, updatedName string) {
+	t.Helper()
+	filter := bson.M{"id": int32(1)}
+	update := bson.M{
+		"$set": bson.M{
+			"id_bigint":             int64(987654321098765),
+			"id_int":                int64(200),
+			"id_timestamp":          time.Date(2024, 7, 1, 15, 30, 0, 0, time.UTC),
+			"id_double":             float64(202.456),
+			"id_bool":               false,
+			"id_cursor":             nil,
+			"created_timestamp":     primitive.Timestamp{T: uint32(1754905699), I: 1},
+			"id_nil":                nil,
+			"id_regex":              primitive.Regex{Pattern: "updated.*", Options: "i"},
+			"id_nested":             nestedDoc,
+			"id_minkey":             primitive.MinKey{},
+			"id_maxkey":             primitive.MaxKey{},
+			"name_varchar":          updatedName,
+			"id_int32_edge":         int32(2147483647),
+			"id_int64_edge":         int64(9223372036854775807),
+			"id_double_max":         float64(-1.7976931348623157e308),
+			"id_double_tiny":        float64(-5e-324),
+			"id_double_negzero":     float64(0),
+			"id_string_empty":       nil,
+			"id_string_special":     "",
+			"id_string_long":        "short",
+			"id_date_edge":          time.Date(9999, 12, 31, 23, 59, 59, 999000000, time.UTC),
+			"id_date_preepoch":      time.Date(1969, 12, 31, 23, 59, 59, 999000000, time.UTC),
+			"id_val_to_null":        nil,
+			"id_val_to_null_string": nil,
+			"id_val_to_null_double": nil,
+			"id_val_to_null_date":   nil,
+			"id_null_stay":          nil,
+			"id_empty_doc":          bson.M{"k": nil, "arr": bson.A{int32(1), int32(2)}},
+			"id_nested_deep":        bson.M{},
+			"id_decimal128":         mustDecimal128("-987.654"),
+			"id_binary":             primitive.Binary{Subtype: 0, Data: []byte("binary_upd")},
+			"id_array":              bson.A{int32(4), "five"},
+			"id_double_nan":         math.Inf(-1),
+			"id_double_inf":         math.NaN(),
+			"excludedColumn":        102,
+			"includedColumn":        int32(202),
+		},
+	}
+	_, err := collection.UpdateOne(ctx, filter, update)
+	require.NoError(t, err, "Failed to update document")
+}
+
+func insertTestData(ctx context.Context, t *testing.T, collection *mongo.Collection, varcharName string) {
 	t.Helper()
 	for i := 1; i <= 5; i++ {
 		doc := seedDocument()
 		doc["id"] = i
 		doc["id_cursor"] = i
+		doc["name_varchar"] = varcharName
 
 		_, err := collection.InsertOne(ctx, doc)
 		require.NoError(t, err, "Failed to insert test data row %d", i)
