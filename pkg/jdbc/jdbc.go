@@ -3,6 +3,7 @@ package jdbc
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"slices"
 	"strconv"
@@ -74,6 +75,38 @@ func MinMaxQuery(stream types.StreamInterface, column string) string {
 	)
 }
 
+// isBinaryColumn reports whether the column holds bytes; before state version 8 the catalog types it as text
+func isBinaryColumn(stream types.StreamInterface, column string) bool {
+	columnType, err := stream.Schema().GetType(column)
+	return err == nil && columnType == types.Binary
+}
+
+// buildMySQLConcat joins the key columns into the text a chunk boundary is saved as. A binary column goes in as
+// 0x-prefixed hex: JSON state cannot carry its bytes, and a comma among them would split the key.
+func buildMySQLConcat(stream types.StreamInterface, columns []string) string {
+	parts := QuoteColumns(columns, constants.MySQL)
+	for i, column := range columns {
+		if isBinaryColumn(stream, column) {
+			parts[i] = fmt.Sprintf("CONCAT('0x', HEX(%s))", parts[i])
+		}
+	}
+	return fmt.Sprintf("CONCAT_WS(',', %s)", strings.Join(parts, ", "))
+}
+
+// DecodeChunkValue returns the value one key column of a chunk boundary stands for: bytes for a binary column saved as
+// hex by buildMySQLConcat, else the text itself, which is how older releases saved binary columns too.
+func DecodeChunkValue(stream types.StreamInterface, column, value string) any {
+	encoded, isHex := strings.CutPrefix(value, "0x")
+	if !isHex || !isBinaryColumn(stream, column) {
+		return value
+	}
+	decoded, err := hex.DecodeString(encoded)
+	if err != nil {
+		return value
+	}
+	return decoded
+}
+
 // NextChunkEndQuery returns the query to calculate the next chunk boundary
 // Example:
 // Input:
@@ -98,8 +131,8 @@ func NextChunkEndQuery(stream types.StreamInterface, columns []string, chunkSize
 
 	var query strings.Builder
 	// SELECT with quoted and concatenated values
-	fmt.Fprintf(&query, "SELECT CONCAT_WS(',', %s) AS key_str FROM (SELECT %s FROM %s",
-		strings.Join(quotedCols, ", "),
+	fmt.Fprintf(&query, "SELECT %s AS key_str FROM (SELECT %s FROM %s",
+		buildMySQLConcat(stream, columns),
 		strings.Join(quotedCols, ", "),
 		quotedTable,
 	)
@@ -255,14 +288,18 @@ func PostgresChunkScanQuery(stream types.StreamInterface, filterColumn string, c
 // For a range [min, max) on columns (c1, c2, c3) it produces conditions like:
 //
 //	(c1 > m1) OR (c1 = m1 AND c2 > m2) OR (c1 = m1 AND c2 = m2 AND c3 >= m3)
-func buildLexicographicChunkCondition(quotedColumns []string, chunk types.Chunk, extraFilter string) string {
-	// formatSQLLiteral returns a properly escaped and quoted string literal for SQL
-	formatSQLLiteral := func(val any) string {
+func buildLexicographicChunkCondition(stream types.StreamInterface, columns, quotedColumns []string, chunk types.Chunk, extraFilter string) string {
+	// formatSQLLiteral returns a properly escaped and quoted string literal for SQL, or a hex literal for bytes
+	formatSQLLiteral := func(column string, val any) string {
 		if val == nil {
 			return "NULL"
 		}
 
 		str := utils.ConvertToString(val)
+		if decoded, isBytes := DecodeChunkValue(stream, column, str).([]byte); isBytes {
+			// MySQL's hex literal; only MySQL maps a column to binary
+			return fmt.Sprintf("X'%x'", decoded)
+		}
 		// Escape single quotes for SQL safety
 		escaped := strings.ReplaceAll(str, "'", "''")
 		return fmt.Sprintf("'%s'", escaped)
@@ -296,7 +333,7 @@ func buildLexicographicChunkCondition(quotedColumns []string, chunk types.Chunk,
 			// Prefix columns must match exactly: c1 = v1 AND c2 = v2 ...
 			for prefixIdx := range colIdx {
 				if prefixIdx < len(values) {
-					andConds = append(andConds, fmt.Sprintf("%s = %s", quotedColumns[prefixIdx], formatSQLLiteral(values[prefixIdx])))
+					andConds = append(andConds, fmt.Sprintf("%s = %s", quotedColumns[prefixIdx], formatSQLLiteral(columns[prefixIdx], values[prefixIdx])))
 				}
 			}
 
@@ -311,7 +348,7 @@ func buildLexicographicChunkCondition(quotedColumns []string, chunk types.Chunk,
 			}
 
 			if colIdx < len(values) {
-				andConds = append(andConds, fmt.Sprintf("%s %s %s", quotedColumns[colIdx], op, formatSQLLiteral(values[colIdx])))
+				andConds = append(andConds, fmt.Sprintf("%s %s %s", quotedColumns[colIdx], op, formatSQLLiteral(columns[colIdx], values[colIdx])))
 			}
 			if len(andConds) > 0 {
 				orGroups = append(orGroups, "("+strings.Join(andConds, " AND ")+")")
@@ -347,9 +384,9 @@ func buildLexicographicChunkCondition(quotedColumns []string, chunk types.Chunk,
 
 // MySQL-Specific Queries
 // buildChunkConditionMySQL builds the condition for a chunk in MySQL.
-func buildChunkConditionMySQL(filterColumns []string, chunk types.Chunk, extraFilter string) string {
+func buildChunkConditionMySQL(stream types.StreamInterface, filterColumns []string, chunk types.Chunk, extraFilter string) string {
 	quotedCols := QuoteColumns(filterColumns, constants.MySQL)
-	return buildLexicographicChunkCondition(quotedCols, chunk, extraFilter)
+	return buildLexicographicChunkCondition(stream, filterColumns, quotedCols, chunk, extraFilter)
 }
 
 // MysqlLimitOffsetScanQuery is used to get the rows
@@ -374,7 +411,7 @@ func MysqlLimitOffsetScanQuery(stream types.StreamInterface, chunk types.Chunk, 
 
 // MySQLWithoutState builds a chunk scan query for MySql
 func MysqlChunkScanQuery(stream types.StreamInterface, filterColumns []string, chunk types.Chunk, extraFilter string) string {
-	condition := buildChunkConditionMySQL(filterColumns, chunk, extraFilter)
+	condition := buildChunkConditionMySQL(stream, filterColumns, chunk, extraFilter)
 	quotedTable := QuoteTable(stream.Namespace(), stream.Name(), constants.MySQL)
 	return fmt.Sprintf("SELECT * FROM %s WHERE %s", quotedTable, condition)
 }
@@ -383,7 +420,7 @@ func MysqlChunkScanQuery(stream types.StreamInterface, filterColumns []string, c
 func MinMaxQueryMySQL(stream types.StreamInterface, columns []string) string {
 	quotedCols := QuoteColumns(columns, constants.MySQL)
 	quotedTable := QuoteTable(stream.Namespace(), stream.Name(), constants.MySQL)
-	concatCols := fmt.Sprintf("CONCAT_WS(',', %s)", strings.Join(quotedCols, ", "))
+	concatCols := buildMySQLConcat(stream, columns)
 
 	orderAsc := strings.Join(quotedCols, ", ")
 	descCols := make([]string, len(quotedCols))
@@ -1113,15 +1150,15 @@ func MSSQLPhysLocChunkScanQuery(stream types.StreamInterface, chunk types.Chunk,
 }
 
 // buildChunkConditionMSSQL builds a WHERE condition for scanning a chunk in MSSQL.
-func buildChunkConditionMSSQL(quotedColumns []string, chunk types.Chunk, extraFilter string) string {
-	return buildLexicographicChunkCondition(quotedColumns, chunk, extraFilter)
+func buildChunkConditionMSSQL(stream types.StreamInterface, columns, quotedColumns []string, chunk types.Chunk, extraFilter string) string {
+	return buildLexicographicChunkCondition(stream, columns, quotedColumns, chunk, extraFilter)
 }
 
 // MSSQLChunkScanQuery returns the SQL query for scanning a chunk in MSSQL
 func MSSQLChunkScanQuery(stream types.StreamInterface, filterColumns []string, chunk types.Chunk, filter string) string {
 	tableName := QuoteTable(stream.Namespace(), stream.Name(), constants.MSSQL)
 	quotedCols := QuoteColumns(filterColumns, constants.MSSQL)
-	condition := buildChunkConditionMSSQL(quotedCols, chunk, filter)
+	condition := buildChunkConditionMSSQL(stream, filterColumns, quotedCols, chunk, filter)
 	if condition == "" {
 		condition = utils.Ternary(filter != "", filter, "1 = 1").(string)
 	}
