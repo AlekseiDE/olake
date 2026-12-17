@@ -95,12 +95,15 @@ func buildMySQLConcat(stream types.StreamInterface, columns []string) string {
 
 // DecodeChunkValue returns the value one key column of a chunk boundary stands for: the bytes of a binary column, which
 // buildMySQLConcat saves as hex, else the text itself.
-func DecodeChunkValue(stream types.StreamInterface, column, value string) any {
-	decoded, err := hex.DecodeString(value)
-	if err != nil || !isBinaryColumn(stream, column) {
-		return value
+func DecodeChunkValue(stream types.StreamInterface, column, value string) (any, error) {
+	if !isBinaryColumn(stream, column) {
+		return value, nil
 	}
-	return decoded
+	decoded, err := hex.DecodeString(value)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode the chunk boundary of binary column[%s]: %w", column, err)
+	}
+	return decoded, nil
 }
 
 // NextChunkEndQuery returns the query to calculate the next chunk boundary
@@ -285,19 +288,19 @@ func PostgresChunkScanQuery(stream types.StreamInterface, filterColumn string, c
 //
 //	(c1 > m1) OR (c1 = m1 AND c2 > m2) OR (c1 = m1 AND c2 = m2 AND c3 >= m3)
 func buildLexicographicChunkCondition(stream types.StreamInterface, columns, quotedColumns []string, chunk types.Chunk, extraFilter string) string {
-	// formatSQLLiteral returns a properly escaped and quoted string literal for SQL, or a hex literal for bytes
+	// formatSQLLiteral returns a properly escaped and quoted string literal for SQL, or a hex literal for a binary column
 	formatSQLLiteral := func(column string, val any) string {
 		if val == nil {
 			return "NULL"
 		}
 
 		str := utils.ConvertToString(val)
-		if decoded, isBytes := DecodeChunkValue(stream, column, str).([]byte); isBytes {
-			// MySQL's hex literal; only MySQL maps a column to binary
-			return fmt.Sprintf("X'%x'", decoded)
-		}
 		// Escape single quotes for SQL safety
 		escaped := strings.ReplaceAll(str, "'", "''")
+		if isBinaryColumn(stream, column) {
+			// MySQL's hex literal, as the value is saved as hex; only MySQL maps a column to binary
+			return fmt.Sprintf("X'%s'", escaped)
+		}
 		return fmt.Sprintf("'%s'", escaped)
 	}
 

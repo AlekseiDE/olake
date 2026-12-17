@@ -840,6 +840,7 @@ func TestDecodeChunkValue(t *testing.T) {
 		column       string
 		value        string
 		want         any
+		wantErr      string
 	}{
 		{
 			name:         "hex in a binary column is its bytes",
@@ -856,11 +857,11 @@ func TestDecodeChunkValue(t *testing.T) {
 			want:         []byte{},
 		},
 		{
-			name:         "a value that is not hex stays text",
+			name:         "a binary column fails on a value that is not hex",
 			stateVersion: 8,
 			column:       "hash",
 			value:        "update12",
-			want:         "update12",
+			wantErr:      "failed to decode the chunk boundary of binary column[hash]",
 		},
 		{
 			name:         "a text column keeps a value that looks like hex",
@@ -880,7 +881,14 @@ func TestDecodeChunkValue(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, DecodeChunkValue(ordersStream(t, tc.stateVersion), tc.column, tc.value))
+			value, err := DecodeChunkValue(ordersStream(t, tc.stateVersion), tc.column, tc.value)
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, value)
 		})
 	}
 }
@@ -1004,13 +1012,13 @@ func TestMysqlChunkScanQuery(t *testing.T) {
 			name:          "a binary column compares with its bytes",
 			filterColumns: []string{"hash"},
 			chunk:         types.Chunk{Min: "", Max: "2C5C27FF"},
-			want:          "SELECT * FROM `shop`.`orders` WHERE (((`hash` >= X''))) AND (((`hash` < X'2c5c27ff')))",
+			want:          "SELECT * FROM `shop`.`orders` WHERE (((`hash` >= X''))) AND (((`hash` < X'2C5C27FF')))",
 		},
 		{
 			name:          "only the binary column of a composite key compares with bytes",
 			filterColumns: []string{"hash", "region"},
 			chunk:         types.Chunk{Min: "2C5C27FF,2C"},
-			want:          "SELECT * FROM `shop`.`orders` WHERE ((`hash` > X'2c5c27ff') OR (`hash` = X'2c5c27ff' AND `region` >= '2C'))",
+			want:          "SELECT * FROM `shop`.`orders` WHERE ((`hash` > X'2C5C27FF') OR (`hash` = X'2C5C27FF' AND `region` >= '2C'))",
 		},
 	}
 
