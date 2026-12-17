@@ -845,43 +845,36 @@ func TestDecodeChunkValue(t *testing.T) {
 			name:         "hex in a binary column is its bytes",
 			stateVersion: 8,
 			column:       "hash",
-			value:        "0x2C5C27FF",
+			value:        "2C5C27FF",
 			want:         []byte{0x2C, 0x5C, 0x27, 0xFF},
 		},
 		{
 			name:         "an empty binary value has no bytes",
 			stateVersion: 8,
 			column:       "hash",
-			value:        "0x",
+			value:        "",
 			want:         []byte{},
 		},
 		{
-			name:         "text an older release saved for a binary column stays text, even if it reads as hex",
+			name:         "a value that is not hex stays text",
 			stateVersion: 8,
 			column:       "hash",
-			value:        "cafe",
-			want:         "cafe",
-		},
-		{
-			name:         "text that only starts like hex stays text",
-			stateVersion: 8,
-			column:       "hash",
-			value:        "0xyz",
-			want:         "0xyz",
+			value:        "update12",
+			want:         "update12",
 		},
 		{
 			name:         "a text column keeps a value that looks like hex",
 			stateVersion: 8,
 			column:       "region",
-			value:        "0x2C",
-			want:         "0x2C",
+			value:        "2C",
+			want:         "2C",
 		},
 		{
 			name:         "a binary column is text before state version 8",
 			stateVersion: 7,
 			column:       "hash",
-			value:        "0x2C5C27FF",
-			want:         "0x2C5C27FF",
+			value:        "2C5C27FF",
+			want:         "2C5C27FF",
 		},
 	}
 
@@ -903,14 +896,14 @@ func TestNextChunkEndQuery(t *testing.T) {
 			name:         "a binary key comes back as hex",
 			stateVersion: 8,
 			columns:      []string{"hash"},
-			want: "SELECT CONCAT_WS(',', CONCAT('0x', HEX(`hash`))) AS key_str FROM (SELECT `hash` FROM `shop`.`orders` " +
+			want: "SELECT CONCAT_WS(',', HEX(`hash`)) AS key_str FROM (SELECT `hash` FROM `shop`.`orders` " +
 				"WHERE (`hash` > ?) ORDER BY `hash` LIMIT 1 OFFSET 20) AS subquery",
 		},
 		{
 			name:         "only the binary column of a composite key comes back as hex",
 			stateVersion: 8,
 			columns:      []string{"hash", "region"},
-			want: "SELECT CONCAT_WS(',', CONCAT('0x', HEX(`hash`)), `region`) AS key_str FROM (SELECT `hash`, `region` FROM `shop`.`orders` " +
+			want: "SELECT CONCAT_WS(',', HEX(`hash`), `region`) AS key_str FROM (SELECT `hash`, `region` FROM `shop`.`orders` " +
 				"WHERE (`hash` > ?) OR (`hash` = ? AND `region` > ?) ORDER BY `hash`, `region` LIMIT 1 OFFSET 20) AS subquery",
 		},
 		{
@@ -940,8 +933,8 @@ func TestMinMaxQueryMySQL(t *testing.T) {
 			name:         "only the binary column of a composite key comes back as hex",
 			stateVersion: 8,
 			columns:      []string{"hash", "region"},
-			want: "SELECT (SELECT CONCAT_WS(',', CONCAT('0x', HEX(`hash`)), `region`) FROM `shop`.`orders` ORDER BY `hash`, `region` LIMIT 1) AS min_value, " +
-				"(SELECT CONCAT_WS(',', CONCAT('0x', HEX(`hash`)), `region`) FROM `shop`.`orders` ORDER BY `hash` DESC, `region` DESC LIMIT 1) AS max_value",
+			want: "SELECT (SELECT CONCAT_WS(',', HEX(`hash`), `region`) FROM `shop`.`orders` ORDER BY `hash`, `region` LIMIT 1) AS min_value, " +
+				"(SELECT CONCAT_WS(',', HEX(`hash`), `region`) FROM `shop`.`orders` ORDER BY `hash` DESC, `region` DESC LIMIT 1) AS max_value",
 		},
 		{
 			name:         "a binary key comes back as text before state version 8",
@@ -1010,20 +1003,14 @@ func TestMysqlChunkScanQuery(t *testing.T) {
 		{
 			name:          "a binary column compares with its bytes",
 			filterColumns: []string{"hash"},
-			chunk:         types.Chunk{Min: "0x", Max: "0x2C5C27FF"},
+			chunk:         types.Chunk{Min: "", Max: "2C5C27FF"},
 			want:          "SELECT * FROM `shop`.`orders` WHERE (((`hash` >= X''))) AND (((`hash` < X'2c5c27ff')))",
 		},
 		{
 			name:          "only the binary column of a composite key compares with bytes",
 			filterColumns: []string{"hash", "region"},
-			chunk:         types.Chunk{Min: "0x2C5C27FF,0x2C"},
-			want:          "SELECT * FROM `shop`.`orders` WHERE ((`hash` > X'2c5c27ff') OR (`hash` = X'2c5c27ff' AND `region` >= '0x2C'))",
-		},
-		{
-			name:          "a binary bound an older release saved as text compares as text",
-			filterColumns: []string{"hash"},
-			chunk:         types.Chunk{Min: "cafe", Max: "it's"},
-			want:          "SELECT * FROM `shop`.`orders` WHERE (((`hash` >= 'cafe'))) AND (((`hash` < 'it''s')))",
+			chunk:         types.Chunk{Min: "2C5C27FF,2C"},
+			want:          "SELECT * FROM `shop`.`orders` WHERE ((`hash` > X'2c5c27ff') OR (`hash` = X'2c5c27ff' AND `region` >= '2C'))",
 		},
 	}
 

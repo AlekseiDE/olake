@@ -405,13 +405,13 @@ func TestMySQLGetOrSplitChunks(t *testing.T) {
 			// every key starts with a byte that is not UTF-8, a comma and a backslash
 			name:       "a binary key bounds its chunks with the hex of its bytes",
 			statements: orders("id binary(4) PRIMARY KEY", "UNHEX(CONCAT('FF2C5C', LPAD(HEX(n), 2, '0')))"),
-			want:       splitAt("0xFF2C5C01", "0xFF2C5C16", "0xFF2C5C2B"),
+			want:       splitAt("FF2C5C01", "FF2C5C16", "FF2C5C2B"),
 			wantToSync: 60,
 		},
 		{
 			name:       "a composite key bounds its chunks with hex for its binary column only",
 			statements: orders("id binary(4), line int, PRIMARY KEY (id, line)", "UNHEX(CONCAT('FF2C5C', LPAD(HEX(n), 2, '0'))), n % 2"),
-			want:       splitAt("0xFF2C5C01,1", "0xFF2C5C16,0", "0xFF2C5C2B,1"),
+			want:       splitAt("FF2C5C01,1", "FF2C5C16,0", "FF2C5C2B,1"),
 			wantToSync: 60,
 		},
 		{

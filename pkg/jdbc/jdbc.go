@@ -81,27 +81,23 @@ func isBinaryColumn(stream types.StreamInterface, column string) bool {
 	return err == nil && columnType == types.Binary
 }
 
-// buildMySQLConcat joins the key columns into the text a chunk boundary is saved as. A binary column goes in as
-// 0x-prefixed hex: JSON state cannot carry its bytes, and a comma among them would split the key.
+// buildMySQLConcat joins the key columns into the text a chunk boundary is saved as. A binary column goes in as hex:
+// JSON state cannot carry its bytes, and a comma among them would split the key.
 func buildMySQLConcat(stream types.StreamInterface, columns []string) string {
 	parts := QuoteColumns(columns, constants.MySQL)
 	for i, column := range columns {
 		if isBinaryColumn(stream, column) {
-			parts[i] = fmt.Sprintf("CONCAT('0x', HEX(%s))", parts[i])
+			parts[i] = fmt.Sprintf("HEX(%s)", parts[i])
 		}
 	}
 	return fmt.Sprintf("CONCAT_WS(',', %s)", strings.Join(parts, ", "))
 }
 
-// DecodeChunkValue returns the value one key column of a chunk boundary stands for: bytes for a binary column saved as
-// hex by buildMySQLConcat, else the text itself, which is how older releases saved binary columns too.
+// DecodeChunkValue returns the value one key column of a chunk boundary stands for: the bytes of a binary column, which
+// buildMySQLConcat saves as hex, else the text itself.
 func DecodeChunkValue(stream types.StreamInterface, column, value string) any {
-	encoded, isHex := strings.CutPrefix(value, "0x")
-	if !isHex || !isBinaryColumn(stream, column) {
-		return value
-	}
-	decoded, err := hex.DecodeString(encoded)
-	if err != nil {
+	decoded, err := hex.DecodeString(value)
+	if err != nil || !isBinaryColumn(stream, column) {
 		return value
 	}
 	return decoded
