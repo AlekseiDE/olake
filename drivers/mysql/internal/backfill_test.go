@@ -409,9 +409,10 @@ func TestMySQLGetOrSplitChunks(t *testing.T) {
 			wantToSync: 60,
 		},
 		{
+			// an id spans up to 30 rows, so the walk has to continue inside one
 			name:       "a composite key bounds its chunks with hex for its binary column only",
-			statements: orders("id binary(4), line int, PRIMARY KEY (id, line)", "UNHEX(CONCAT('FF2C5C', LPAD(HEX(n), 2, '0'))), n % 2"),
-			want:       splitAt("FF2C5C01,1", "FF2C5C16,0", "FF2C5C2B,1"),
+			statements: orders("id binary(4), line int, PRIMARY KEY (id, line)", "UNHEX(CONCAT('FF2C5C', LPAD(HEX(n DIV 30), 2, '0'))), n"),
+			want:       splitAt("FF2C5C00,1", "FF2C5C00,22", "FF2C5C01,43"),
 			wantToSync: 60,
 		},
 		{
