@@ -129,6 +129,11 @@ func ParseFilterValue(dataType types.DataType, v any) (any, error) {
 	}
 }
 
+// DecodeBinary returns the bytes behind the hex a binary value is kept as in state
+func DecodeBinary(value string) ([]byte, error) {
+	return hex.DecodeString(value)
+}
+
 // reformatWallClock reads v as a Date or a DateTime, keeping the wall clock it shows.
 // isTimestampInDB is as for ReformatDate.
 func reformatWallClock(dataType types.DataType, v any, isTimestampInDB bool) (any, error) {

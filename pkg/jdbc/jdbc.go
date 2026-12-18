@@ -3,7 +3,6 @@ package jdbc
 import (
 	"context"
 	"database/sql"
-	"encoding/hex"
 	"fmt"
 	"slices"
 	"strconv"
@@ -87,6 +86,7 @@ func buildMySQLConcat(stream types.StreamInterface, columns []string) string {
 	parts := QuoteColumns(columns, constants.MySQL)
 	for i, column := range columns {
 		if isBinaryColumn(stream, column) {
+			// TODO: unify the hex logic of backfill with the incremental cursor's, which encodes and decodes it in Go
 			parts[i] = fmt.Sprintf("HEX(%s)", parts[i])
 		}
 	}
@@ -99,7 +99,7 @@ func DecodeChunkValue(stream types.StreamInterface, column, value string) (any, 
 	if !isBinaryColumn(stream, column) {
 		return value, nil
 	}
-	decoded, err := hex.DecodeString(value)
+	decoded, err := typeutils.DecodeBinary(value)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode the chunk boundary of binary column[%s]: %w", column, err)
 	}
