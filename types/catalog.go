@@ -82,6 +82,16 @@ func (s SelectedColumns) MarshalJSON() ([]byte, error) {
 	return json.Marshal(alias{Columns: sorted, SyncNewColumns: s.SyncNewColumns})
 }
 
+// SnapshotTarget configures a companion upsert/snapshot table maintained alongside an
+// append-only CDC history stream from a single source read (backfill + CDC).
+type SnapshotTarget struct {
+	Enabled             bool    `json:"enabled"`
+	DestinationDatabase string  `json:"destination_database,omitempty"`
+	DestinationTable    string  `json:"destination_table,omitempty"`
+	PartitionRegex      string  `json:"partition_regex,omitempty"`
+	UpdateType          *string `json:"update_type,omitempty"`
+}
+
 type StreamMetadata struct {
 	ChunkColumn    string  `json:"chunk_column,omitempty"`
 	PartitionRegex string  `json:"partition_regex"`
@@ -101,6 +111,7 @@ type StreamMetadata struct {
 	CursorField         string           `json:"cursor_field,omitempty"`
 	DestinationDatabase string           `json:"destination_database,omitempty"`
 	DestinationTable    string           `json:"destination_table,omitempty"`
+	SnapshotTarget      *SnapshotTarget  `json:"snapshot_target,omitempty"`
 }
 
 // resolveConfigurableField returns the first non-zero value.
@@ -533,6 +544,7 @@ func GetStreamsDelta(oldStreams, newStreams *Catalog, destinationType Destinatio
 					(oldMetadata.Filter != newMetadata.Filter) ||
 					(oldMetadata.UseSourceColumnNames != newMetadata.UseSourceColumnNames) ||
 					!reflect.DeepEqual(oldMetadata.FilterConfig, newMetadata.FilterConfig) ||
+					!reflect.DeepEqual(oldMetadata.SnapshotTarget, newMetadata.SnapshotTarget) ||
 					(oldSyncMode != newSyncMode) ||
 					(oldDestinationDatabase != newDestinationDatabase) ||
 					(oldDestinationTable != newDestinationTable) ||

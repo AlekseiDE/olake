@@ -3,6 +3,7 @@ package abstract
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"time"
@@ -42,14 +43,20 @@ func (a *AbstractDriver) Backfill(mainCtx context.Context, backfilledStreams cha
 	logger.Infof("Starting backfill for stream[%s] with %d chunks", stream.GetStream().Name, len(chunks))
 
 	filterDataBySelectedColumnsFn := stream.RetainSelectedColumns()
+	hasSnapshot := stream.Self() != nil && stream.Self().HasSnapshotTarget()
+	var snapStream types.StreamInterface
+	if hasSnapshot {
+		snapStream = stream.Self().SnapshotStream()
+	}
 
 	chunkProcessor := func(gCtx context.Context, _ int, chunk types.Chunk) (err error) {
 		// create backfill context, so that main context not affected if backfill retries
 		backfillCtx, backfillCtxCancel := context.WithCancel(gCtx)
 		defer backfillCtxCancel()
 
+		applyFilter := slices.Contains(constants.FullRefreshPostReadFilterDrivers, constants.DriverType(a.driver.Type()))
 		threadID := generateThreadID(stream.ID(), fmt.Sprintf("min[%v]-max[%v]", chunk.Min, chunk.Max))
-		inserter, prevMetadataState, err := pool.NewWriter(backfillCtx, stream, destination.WithBackfill(true), destination.WithThreadID(threadID), destination.WithApplyFilter(slices.Contains(constants.FullRefreshPostReadFilterDrivers, constants.DriverType(a.driver.Type()))))
+		inserter, prevMetadataState, err := pool.NewWriter(backfillCtx, stream, destination.WithBackfill(true), destination.WithThreadID(threadID), destination.WithApplyFilter(applyFilter))
 		if err != nil {
 			return fmt.Errorf("failed to create new writer thread: %w", err)
 		}
@@ -67,11 +74,24 @@ func (a *AbstractDriver) Backfill(mainCtx context.Context, backfilledStreams cha
 
 		defer handleWriterCleanup(backfillCtx, backfillCtxCancel, &err, inserter, threadID, nil, nil)
 
-		if prevMetadataState != nil {
-			if slices.Contains(prevMetadataState.FullRefreshCommittedIDs, threadID) {
-				logger.Infof("Thread[%s]: chunk min[%v] and max[%v] already committed, skipping", threadID, chunk.Min, chunk.Max)
-				return nil
+		primaryCommitted := prevMetadataState != nil && slices.Contains(prevMetadataState.FullRefreshCommittedIDs, threadID)
+
+		var snapInserter *destination.WriterThread
+		snapCommitted := true
+		if hasSnapshot {
+			snapThreadID := threadID + "_snapshot"
+			var snapPrevMeta *types.MetadataState
+			snapInserter, snapPrevMeta, err = pool.NewWriter(backfillCtx, snapStream, destination.WithBackfill(true), destination.WithThreadID(snapThreadID), destination.WithDisableStats(true), destination.WithApplyFilter(applyFilter))
+			if err != nil {
+				return fmt.Errorf("failed to create snapshot writer thread: %w", err)
 			}
+			defer handleWriterCleanup(backfillCtx, backfillCtxCancel, &err, snapInserter, snapThreadID, nil, nil)
+			snapCommitted = snapPrevMeta != nil && slices.Contains(snapPrevMeta.FullRefreshCommittedIDs, snapThreadID)
+		}
+
+		if primaryCommitted && snapCommitted {
+			logger.Infof("Thread[%s]: chunk min[%v] and max[%v] already committed, skipping", threadID, chunk.Min, chunk.Max)
+			return nil
 		}
 
 		logger.Infof("Thread[%s]: created writer for chunk min[%s] and max[%s] of stream %s", threadID, chunk.Min, chunk.Max, stream.ID())
@@ -91,7 +111,28 @@ func (a *AbstractDriver) Backfill(mainCtx context.Context, backfilledStreams cha
 
 			filteredData := filterDataBySelectedColumnsFn(data)
 
-			return inserter.Push(ctx, types.CreateRawRecord(filteredData, olakeColumns, nil), sourceBytes)
+			if !primaryCommitted {
+				// Clone before pushing to primary when snapshot also needs the record, since
+				// FlattenAndCleanData mutates record.Data and record.OlakeColumns in place.
+				var snapData map[string]any
+				var snapCols map[string]any
+				if !snapCommitted {
+					snapData = maps.Clone(filteredData)
+					snapCols = maps.Clone(olakeColumns)
+				}
+				if err := inserter.Push(ctx, types.CreateRawRecord(filteredData, olakeColumns, nil), sourceBytes); err != nil {
+					return err
+				}
+				if !snapCommitted {
+					return snapInserter.Push(ctx, types.CreateRawRecord(snapData, snapCols, nil), 0)
+				}
+				return nil
+			}
+
+			if !snapCommitted {
+				return snapInserter.Push(ctx, types.CreateRawRecord(filteredData, olakeColumns, nil), 0)
+			}
+			return nil
 		})
 	}
 	utils.ConcurrentInGroupWithRetry(a.GlobalConnGroup, chunks, a.driver.MaxRetries(), chunkProcessor)

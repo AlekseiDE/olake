@@ -76,6 +76,9 @@ func Drop(stream types.StreamInterface) error {
 
 func indexDir(baseDir string, stream types.StreamInterface) string {
 	streamID := stream.ID()
+	if cs := stream.Self(); cs != nil && cs.IsSnapshotTarget() {
+		streamID = cs.WriterArtifactKey()
+	}
 	// new feature so direct use destination database name present in stream
 	baseDir = filepath.Join(baseDir, stream.GetDestinationDatabase(nil))
 	sum := sha256.Sum256([]byte(streamID))

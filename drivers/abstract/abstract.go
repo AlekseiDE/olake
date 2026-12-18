@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -446,12 +447,13 @@ func handleWriterCleanup(ctx context.Context, cancel context.CancelFunc, err *er
 		}
 		closeErr = closeWriter(w, mtStateValue)
 	case cdcWriters:
-		// Multiple writers keyed by stream ID
+		// Multiple writers keyed by stream ID (plus optional #snapshot suffix for dual-write targets)
 		closeErr = closeWriters(w.writers, w.closeLimit, func(streamID string, inserter *destination.WriterThread) error {
 			var mtStateValue any
 			if mtState != nil {
 				if mtStateValueByStream, ok := (*mtState).(map[string]any); ok {
-					mtStateValue = mtStateValueByStream[streamID]
+					baseID := strings.TrimSuffix(streamID, types.SnapshotWriterKeySuffix)
+					mtStateValue = mtStateValueByStream[baseID]
 				} else {
 					mtStateValue = *mtState
 				}

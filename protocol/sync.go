@@ -256,6 +256,10 @@ func classifyStreams(catalog *types.Catalog, streams []*types.Stream, state *typ
 			failure = fmt.Errorf("stream %s has an invalid write mode: %w", elem.ID(), err)
 			return true
 		}
+		if err := elem.ValidateSnapshotTarget(destinationType); err != nil {
+			failure = fmt.Errorf("stream %s has an invalid snapshot_target: %w", elem.ID(), err)
+			return true
+		}
 
 		filter, isLegacy, err := elem.GetFilter()
 		if err != nil {
