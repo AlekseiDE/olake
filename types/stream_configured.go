@@ -15,12 +15,17 @@ const (
 	codeWriteModeNoneAvailable = "catalog.write_mode_none_available"
 	// codeWriteModeNotAvailable marks a stream whose write mode is not in its available_write_modes.
 	codeWriteModeNotAvailable = "catalog.write_mode_not_available"
+	// codeSnapshotTargetInvalid marks a stream with an invalid dual-write snapshot_target configuration.
+	codeSnapshotTargetInvalid = "catalog.snapshot_target_invalid"
+	// SnapshotWriterKeySuffix differentiates a companion snapshot target's writer/index key from its primary stream.
+	SnapshotWriterKeySuffix = "#snapshot"
 )
 
 // Input/Processed object for Stream
 type ConfiguredStream struct {
-	StreamMetadata StreamMetadata `json:"-"`
-	Stream         *Stream        `json:"stream,omitempty"`
+	StreamMetadata   StreamMetadata `json:"-"`
+	Stream           *Stream        `json:"stream,omitempty"`
+	isSnapshotTarget bool
 }
 
 type FilterConfig struct {
@@ -394,4 +399,99 @@ func (s *ConfiguredStream) UpsertApplies(destinationType DestinationType) bool {
 // Kafka upsert (!append && dedup_keys set).
 func (s *ConfiguredStream) ResolveUpsertOp() bool {
 	return !s.AppendModeEnabled() && len(s.StreamMetadata.DedupKeys) > 0
+}
+
+// HasSnapshotTarget reports whether this stream maintains a companion upsert snapshot table
+// alongside its append-only history table.
+func (s *ConfiguredStream) HasSnapshotTarget() bool {
+	return s != nil && !s.isSnapshotTarget && s.StreamMetadata.SnapshotTarget != nil && s.StreamMetadata.SnapshotTarget.Enabled
+}
+
+// IsSnapshotTarget reports whether this ConfiguredStream represents a derived companion snapshot target.
+func (s *ConfiguredStream) IsSnapshotTarget() bool {
+	return s != nil && s.isSnapshotTarget
+}
+
+// WriterArtifactKey returns the unique key used for per-table destination artifacts (schema cache, stream index).
+func (s *ConfiguredStream) WriterArtifactKey() string {
+	if s.isSnapshotTarget {
+		return s.ID() + SnapshotWriterKeySuffix
+	}
+	return s.ID()
+}
+
+// SnapshotStream derives the companion upsert ConfiguredStream for a stream with snapshot_target enabled.
+// It shares the source Stream schema and primary keys while targeting an independent upsert table
+// (unpartitioned by default, defaulting to <table>_current when placed in the same database).
+func (s *ConfiguredStream) SnapshotStream() *ConfiguredStream {
+	if !s.HasSnapshotTarget() {
+		return nil
+	}
+	st := s.StreamMetadata.SnapshotTarget
+	snapMeta := s.StreamMetadata
+	appendFalse := false
+	snapMeta.AppendMode = &appendFalse
+	snapMeta.SnapshotTarget = nil
+	snapMeta.PartitionRegex = st.PartitionRegex
+	snapMeta.UpdateType = st.UpdateType
+
+	primaryDB := s.GetDestinationDatabase(nil)
+	primaryTable := s.GetDestinationTable()
+
+	if st.DestinationDatabase != "" {
+		snapMeta.DestinationDatabase = st.DestinationDatabase
+	}
+
+	resolvedSnapDB := primaryDB
+	if st.DestinationDatabase != "" {
+		resolvedSnapDB = utils.Reformat(st.DestinationDatabase)
+	}
+
+	switch {
+	case st.DestinationTable != "":
+		snapMeta.DestinationTable = st.DestinationTable
+	case resolvedSnapDB == primaryDB:
+		snapMeta.DestinationTable = primaryTable + "_current"
+	default:
+		snapMeta.DestinationTable = primaryTable
+	}
+
+	return &ConfiguredStream{
+		StreamMetadata:   snapMeta,
+		Stream:           s.Stream,
+		isSnapshotTarget: true,
+	}
+}
+
+// ValidateSnapshotTarget validates the dual-write snapshot_target configuration against the
+// primary stream and target destination.
+func (s *ConfiguredStream) ValidateSnapshotTarget(destinationType DestinationType) error {
+	if !s.HasSnapshotTarget() {
+		return nil
+	}
+	if !s.AppendModeEnabled() {
+		return errs.Precondition(errs.ConfigInvalid, codeSnapshotTargetInvalid,
+			fmt.Errorf("snapshot_target requires append_mode=true on the primary stream"))
+	}
+	if !UpsertSupported(destinationType) {
+		return errs.Precondition(errs.ConfigInvalid, codeSnapshotTargetInvalid,
+			fmt.Errorf("snapshot_target requires an upsert-capable destination, got %s", destinationType))
+	}
+
+	snap := s.SnapshotStream()
+	if snap.GetDestinationDatabase(nil) == s.GetDestinationDatabase(nil) &&
+		snap.GetDestinationTable() == s.GetDestinationTable() {
+		return errs.Precondition(errs.ConfigInvalid, codeSnapshotTargetInvalid,
+			fmt.Errorf("snapshot_target destination %s.%s must differ from primary stream destination",
+				snap.GetDestinationDatabase(nil), snap.GetDestinationTable()))
+	}
+
+	if err := snap.ValidateUpdateType(destinationType); err != nil {
+		return errs.Precondition(errs.ConfigInvalid, codeSnapshotTargetInvalid,
+			fmt.Errorf("snapshot_target has an invalid update type: %w", err))
+	}
+	if err := snap.ValidateWriteMode(destinationType); err != nil {
+		return fmt.Errorf("snapshot_target has an invalid write mode: %w", err)
+	}
+	return nil
 }

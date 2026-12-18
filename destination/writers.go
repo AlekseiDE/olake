@@ -22,6 +22,9 @@ type (
 		ThreadID                 string
 		ApplyFilter              bool
 		KeepDeletesThroughFilter bool
+		// DisableStats suppresses ReadCount/BytesRead/RecordsFiltered increments for
+		// secondary mirror writers (e.g. snapshot_target) so source stats are counted once.
+		DisableStats bool
 		// TableIndex maps _olake_id to the row's location in the destination table.
 		TableIndex types.StreamIndex
 	}
@@ -67,6 +70,7 @@ type (
 		recordsFiltered atomic.Int64
 		bytesPushed     atomic.Int64
 		bufferBytes     int64 // source bytes currently held in buffer (for byte-based flush)
+		disableStats    bool
 	}
 )
 
@@ -93,6 +97,19 @@ func WithKeepDeletesThroughFilter(keep bool) ThreadOptions {
 	return func(opt *Options) {
 		opt.KeepDeletesThroughFilter = keep
 	}
+}
+
+func WithDisableStats(disable bool) ThreadOptions {
+	return func(opt *Options) {
+		opt.DisableStats = disable
+	}
+}
+
+func writerArtifactKey(stream types.StreamInterface) string {
+	if cs := stream.Self(); cs != nil {
+		return cs.WriterArtifactKey()
+	}
+	return stream.ID()
 }
 
 // NewWriterPool manages a destination's shared resources (e.g., Iceberg JVM) and connection health.
@@ -128,7 +145,7 @@ func NewWriterPool(ctx context.Context, config *types.WriterConfig, syncStreams 
 		return nil, fmt.Errorf("failed to test destination: %w", err)
 	}
 
-	for _, stream := range syncStreams {
+	registerStreamArtifact := func(stream types.StreamInterface) error {
 		artifact := &writerSchema{
 			mu:     sync.RWMutex{},
 			schema: nil,
@@ -137,13 +154,26 @@ func NewWriterPool(ctx context.Context, config *types.WriterConfig, syncStreams 
 		if !stream.AppendModeEnabled() && stream.GetUpdateType().NeedsTableIndex(config.Type) {
 			streamIndex, err := indexdb.Open(stream)
 			if err != nil {
-				pool.Shutdown(ctx)
-				return nil, err
+				return err
 			}
 			artifact.streamIndex = streamIndex
 		}
 
-		pool.writerSchema.Store(stream.ID(), artifact)
+		pool.writerSchema.Store(writerArtifactKey(stream), artifact)
+		return nil
+	}
+
+	for _, stream := range syncStreams {
+		if err := registerStreamArtifact(stream); err != nil {
+			pool.Shutdown(ctx)
+			return nil, err
+		}
+		if cs := stream.Self(); cs != nil && cs.HasSnapshotTarget() {
+			if err := registerStreamArtifact(cs.SnapshotStream()); err != nil {
+				pool.Shutdown(ctx)
+				return nil, err
+			}
+		}
 	}
 
 	return pool, nil
@@ -181,9 +211,10 @@ func (w *WriterPool) NewWriter(ctx context.Context, stream types.StreamInterface
 		one(opts)
 	}
 
-	rawStreamArtifact, ok := w.writerSchema.Load(stream.ID())
+	key := writerArtifactKey(stream)
+	rawStreamArtifact, ok := w.writerSchema.Load(key)
 	if !ok {
-		return nil, nil, fmt.Errorf("failed to get stream artifacts for stream[%s]", stream.ID())
+		return nil, nil, fmt.Errorf("failed to get stream artifacts for stream[%s]", key)
 	}
 
 	streamArtifact, ok := rawStreamArtifact.(*writerSchema)
@@ -235,6 +266,7 @@ func (w *WriterPool) NewWriter(ctx context.Context, stream types.StreamInterface
 		stats:          w.stats,
 		streamArtifact: streamArtifact,
 		group:          utils.NewCGroupWithLimit(ctx, 1), // currently only one thread (To make sure flush can run parallel when buffer filling)
+		disableStats:   opts.DisableStats,
 	}, prevStreamState, nil
 }
 
@@ -250,11 +282,13 @@ func (wt *WriterThread) Push(ctx context.Context, record types.RawRecord, source
 		// if group context is done, return the group err (retry error as there can be rate limits on s3)
 		return wt.group.Block()
 	default:
-		wt.stats.ReadCount.Add(1)
-		wt.recordsPushed.Add(1)
-		if sourceBytes != 0 {
-			wt.stats.BytesRead.Add(sourceBytes)
-			wt.bytesPushed.Add(sourceBytes)
+		if !wt.disableStats {
+			wt.stats.ReadCount.Add(1)
+			wt.recordsPushed.Add(1)
+			if sourceBytes != 0 {
+				wt.stats.BytesRead.Add(sourceBytes)
+				wt.bytesPushed.Add(sourceBytes)
+			}
 		}
 		wt.buffer = append(wt.buffer, record)
 		wt.bufferBytes += sourceBytes
@@ -323,8 +357,10 @@ func (wt *WriterThread) write(ctx context.Context, records []types.RawRecord) (i
 		return 0, fmt.Errorf("failed to flatten and clean data: %w", err)
 	}
 	filtered := int64(recordsCountBeforeFiltering - len(records))
-	wt.stats.RecordsFiltered.Add(filtered)
-	wt.recordsFiltered.Add(filtered)
+	if !wt.disableStats {
+		wt.stats.RecordsFiltered.Add(filtered)
+		wt.recordsFiltered.Add(filtered)
+	}
 	// TODO: after flattening record type raw_record not make sense
 	if evolution {
 		wt.streamArtifact.mu.Lock()
@@ -350,6 +386,9 @@ func (wt *WriterThread) write(ctx context.Context, records []types.RawRecord) (i
 // retry or abort) so the stats reflect only committed data and retried attempts are
 // not double-counted.
 func (wt *WriterThread) rollbackStats() {
+	if wt.disableStats {
+		return
+	}
 	wt.stats.ReadCount.Add(-wt.recordsPushed.Load())
 	wt.stats.RecordsFiltered.Add(-wt.recordsFiltered.Load())
 	wt.stats.BytesRead.Add(-wt.bytesPushed.Load())
@@ -418,10 +457,18 @@ func DropStreams(ctx context.Context, config *types.WriterConfig, dropStreams []
 		return nil
 	}
 
+	allDropStreams := make([]types.StreamInterface, 0, len(dropStreams))
+	for _, stream := range dropStreams {
+		allDropStreams = append(allDropStreams, stream)
+		if cs := stream.Self(); cs != nil && cs.HasSnapshotTarget() {
+			allDropStreams = append(allDropStreams, cs.SnapshotStream())
+		}
+	}
+
 	// Always drop the stream index: dropStreams carry the new update type, not the one the
 	// index was built under, so a dv/pos -> eq clear would otherwise leave a stale index
 	// that outlives the recreated table. Dropping a missing index is a no-op.
-	for _, stream := range dropStreams {
+	for _, stream := range allDropStreams {
 		if err := indexdb.Drop(stream); err != nil {
 			return err
 		}
@@ -444,7 +491,7 @@ func DropStreams(ctx context.Context, config *types.WriterConfig, dropStreams []
 		}
 	}()
 
-	if err := adapter.DropStreams(ctx, dropStreams); err != nil {
+	if err := adapter.DropStreams(ctx, allDropStreams); err != nil {
 		return fmt.Errorf("failed to drop streams: %w", err)
 	}
 

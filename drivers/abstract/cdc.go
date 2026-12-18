@@ -3,8 +3,10 @@ package abstract
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -118,18 +120,26 @@ func (a *AbstractDriver) streamChanges(mainCtx context.Context, pool *destinatio
 	var finalMetadataState any
 	clearDedup := false
 	writers := make(map[string]*destination.WriterThread)
+	allWriters := make(map[string]*destination.WriterThread)
+	snapWriters := make(map[string]*destination.WriterThread)
+	snapStreams := make(map[string]types.StreamInterface)
+	skipPrimary := make(map[string]bool)
+	skipSnapshot := make(map[string]bool)
 	metadataStates := make(map[string]any)
 	// true (default) → overlap window open, inserts emit "i" (equality delete + write).
 	// false          → steady-state, inserts emit "c" (write only).
 	dedupInserts := make(map[string]bool, len(streams))
+	snapDedupInserts := make(map[string]bool)
 
+	keepDeletesThroughFilter := slices.Contains(constants.CDCKeepDeletesThroughFilterDrivers, constants.DriverType(a.driver.Type()))
 	for _, stream := range streams {
 		threadID := generateThreadID(stream.ID(), "")
-		w, writerMeta, createErr := pool.NewWriter(cdcCtx, stream, destination.WithThreadID(threadID), destination.WithApplyFilter(true), destination.WithKeepDeletesThroughFilter(slices.Contains(constants.CDCKeepDeletesThroughFilterDrivers, constants.DriverType(a.driver.Type()))))
+		w, writerMeta, createErr := pool.NewWriter(cdcCtx, stream, destination.WithThreadID(threadID), destination.WithApplyFilter(true), destination.WithKeepDeletesThroughFilter(keepDeletesThroughFilter))
 		if createErr != nil {
 			return fmt.Errorf("failed to create CDC writer for stream %s: %w", stream.ID(), createErr)
 		}
 		writers[stream.ID()] = w
+		allWriters[stream.ID()] = w
 		var writerMetaState any
 
 		dedupInserts[stream.ID()] = true
@@ -139,40 +149,179 @@ func (a *AbstractDriver) streamChanges(mainCtx context.Context, pool *destinatio
 				dedupInserts[stream.ID()] = *writerMeta.DedupInserts
 			}
 		}
-		metadataStates[stream.ID()] = writerMetaState
+
+		if cs := stream.Self(); cs != nil && cs.HasSnapshotTarget() {
+			snapStream := cs.SnapshotStream()
+			snapThreadID := threadID + "_snapshot"
+			sw, snapMeta, snapCreateErr := pool.NewWriter(cdcCtx, snapStream, destination.WithThreadID(snapThreadID), destination.WithDisableStats(true), destination.WithApplyFilter(true), destination.WithKeepDeletesThroughFilter(keepDeletesThroughFilter))
+			if snapCreateErr != nil {
+				return fmt.Errorf("failed to create CDC snapshot writer for stream %s: %w", stream.ID(), snapCreateErr)
+			}
+			snapWriters[stream.ID()] = sw
+			snapStreams[stream.ID()] = snapStream
+			allWriters[stream.ID()+types.SnapshotWriterKeySuffix] = sw
+
+			var snapMetaState any
+			snapDedupInserts[stream.ID()] = true
+			if snapMeta != nil {
+				snapMetaState = snapMeta.State
+				if snapMeta.DedupInserts != nil {
+					snapDedupInserts[stream.ID()] = *snapMeta.DedupInserts
+				}
+			}
+
+			if equalMetadataStates(writerMetaState, snapMetaState) {
+				metadataStates[stream.ID()] = writerMetaState
+			} else {
+				var savedGlobal *types.GlobalState
+				if a.state != nil {
+					savedGlobal = a.state.GetGlobal()
+				}
+				switch {
+				case !isEmptyMetadataState(writerMetaState) && (isEmptyMetadataState(snapMetaState) || matchesSavedGlobalState(snapMetaState, savedGlobal)):
+					// Primary already committed the previous sync window; replay only into the lagging snapshot table.
+					metadataStates[stream.ID()] = snapMetaState
+					metadataStates[stream.ID()+types.SnapshotWriterKeySuffix] = writerMetaState
+					skipPrimary[stream.ID()] = true
+				case !isEmptyMetadataState(snapMetaState) && (isEmptyMetadataState(writerMetaState) || matchesSavedGlobalState(writerMetaState, savedGlobal)):
+					// Snapshot already committed the previous sync window; replay only into the lagging history table.
+					metadataStates[stream.ID()] = writerMetaState
+					metadataStates[stream.ID()+types.SnapshotWriterKeySuffix] = snapMetaState
+					skipSnapshot[stream.ID()] = true
+				default:
+					metadataStates[stream.ID()] = writerMetaState
+				}
+			}
+		} else {
+			metadataStates[stream.ID()] = writerMetaState
+		}
 	}
 
 	// each writer close is a final flush and a commit to its own table; run up to max_threads of them
 	// at once, the same bound backfill uses for its chunk writers
-	defer handleWriterCleanup(cdcCtx, cdcCtxCancel, &err, cdcWriters{writers: writers, closeLimit: a.driver.MaxConnections()}, "", &finalMetadataState, &clearDedup)
+	defer handleWriterCleanup(cdcCtx, cdcCtxCancel, &err, cdcWriters{writers: allWriters, closeLimit: a.driver.MaxConnections()}, "", &finalMetadataState, &clearDedup)
 
 	finalMetadataState, err = a.driver.StreamChanges(cdcCtx, streamIndex, metadataStates, func(ctx context.Context, change CDCChange) error {
-		writer := writers[change.Stream.ID()]
+		streamID := change.Stream.ID()
+		writer := writers[streamID]
+		snapWriter := snapWriters[streamID]
+		writePrimary := !skipPrimary[streamID]
+		writeSnapshot := snapWriter != nil && !skipSnapshot[streamID]
+		if !writePrimary && !writeSnapshot {
+			return nil
+		}
+
 		var olakeID string
 		if change.Kind == "truncate" {
 			olakeID = truncateOlakeID(change)
 		} else {
 			olakeID = utils.GetKeysHash(change.Data, change.Stream.GetStream().SourceDefinedPrimaryKey.Array()...)
 		}
-		olakeColumns := map[string]any{
-			constants.OlakeID:        olakeID,
-			constants.OpType:         mapChangeKindToOperationType(change.Kind, dedupInserts[change.Stream.ID()], change.Stream),
-			constants.CdcTimestamp:   change.Timestamp,
-			constants.OlakeTimestamp: time.Now().UTC(),
-		}
-		maps.Copy(olakeColumns, change.ExtraColumns)
+		now := time.Now().UTC()
 
-		filterDataBySelectedColumnsFn, exists := filterDataBySelectedColumnsFns[change.Stream.ID()]
+		filterDataBySelectedColumnsFn, exists := filterDataBySelectedColumnsFns[streamID]
 		if !exists {
 			filterDataBySelectedColumnsFn = change.Stream.RetainSelectedColumns()
-			filterDataBySelectedColumnsFns[change.Stream.ID()] = filterDataBySelectedColumnsFn
+			filterDataBySelectedColumnsFns[streamID] = filterDataBySelectedColumnsFn
 		}
 		filteredData := filterDataBySelectedColumnsFn(change.Data)
 
-		return writer.Push(ctx, types.CreateRawRecord(filteredData, olakeColumns, change.UnavailableColumns), change.Bytes)
+		// Snapshot data must be cloned before pushing to primary, since FlattenAndCleanData
+		// mutates record.Data in place concurrently on each writer's flush goroutine.
+		var snapData map[string]any
+		if writePrimary && writeSnapshot {
+			snapData = maps.Clone(filteredData)
+		} else if writeSnapshot {
+			snapData = filteredData
+		}
+
+		if writePrimary {
+			olakeColumns := map[string]any{
+				constants.OlakeID:        olakeID,
+				constants.OpType:         mapChangeKindToOperationType(change.Kind, dedupInserts[streamID], change.Stream),
+				constants.CdcTimestamp:   change.Timestamp,
+				constants.OlakeTimestamp: now,
+			}
+			maps.Copy(olakeColumns, change.ExtraColumns)
+			if err := writer.Push(ctx, types.CreateRawRecord(filteredData, olakeColumns, change.UnavailableColumns), change.Bytes); err != nil {
+				return err
+			}
+		}
+
+		if writeSnapshot {
+			snapOlakeColumns := map[string]any{
+				constants.OlakeID:        olakeID,
+				constants.OpType:         mapChangeKindToOperationType(change.Kind, snapDedupInserts[streamID], snapStreams[streamID]),
+				constants.CdcTimestamp:   change.Timestamp,
+				constants.OlakeTimestamp: now,
+			}
+			maps.Copy(snapOlakeColumns, change.ExtraColumns)
+			var unavailable []string
+			if writePrimary && len(change.UnavailableColumns) > 0 {
+				unavailable = slices.Clone(change.UnavailableColumns)
+			} else {
+				unavailable = change.UnavailableColumns
+			}
+			if err := snapWriter.Push(ctx, types.CreateRawRecord(snapData, snapOlakeColumns, unavailable), 0); err != nil {
+				return err
+			}
+		}
+
+		return nil
 	})
 
 	return err
+}
+
+func equalMetadataStates(a, b any) bool {
+	if isEmptyMetadataState(a) && isEmptyMetadataState(b) {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func isEmptyMetadataState(v any) bool {
+	if v == nil {
+		return true
+	}
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s) == ""
+	}
+	return false
+}
+
+// matchesSavedGlobalState reports whether a table's committed 2PC metadata state equals the
+// source's last saved global state (comparing both directly and against a nested "state" object,
+// as used by MySQLGlobalState).
+func matchesSavedGlobalState(rawMetaState any, savedGlobal *types.GlobalState) bool {
+	if savedGlobal == nil || savedGlobal.State == nil {
+		return false
+	}
+	metaStr, ok := rawMetaState.(string)
+	if !ok || strings.TrimSpace(metaStr) == "" {
+		return false
+	}
+	var metaObj any
+	if err := json.Unmarshal([]byte(metaStr), &metaObj); err != nil {
+		return false
+	}
+	globalBytes, err := json.Marshal(savedGlobal.State)
+	if err != nil {
+		return false
+	}
+	var globalObj any
+	if err := json.Unmarshal(globalBytes, &globalObj); err != nil {
+		return false
+	}
+	if reflect.DeepEqual(metaObj, globalObj) {
+		return true
+	}
+	if globalMap, ok := globalObj.(map[string]any); ok {
+		if nested, exists := globalMap["state"]; exists && reflect.DeepEqual(metaObj, nested) {
+			return true
+		}
+	}
+	return false
 }
 
 // truncateOlakeID builds a deterministic synthetic _olake_id for a CDC TRUNCATE marker row
