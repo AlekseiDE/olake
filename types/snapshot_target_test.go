@@ -135,4 +135,74 @@ func TestConfiguredStream_SnapshotTarget(t *testing.T) {
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "invalid update type")
 	})
+
+	t.Run("hard_delete defaults to false and propagates from snapshot_target", func(t *testing.T) {
+		defaultPrimary := baseStream(StreamMetadata{
+			StreamName:          "orders",
+			AppendMode:          &appendTrue,
+			DestinationDatabase: "raw_cdc",
+			SnapshotTarget: &SnapshotTarget{
+				Enabled:             true,
+				DestinationDatabase: "raw_cdc_current",
+			},
+		})
+		assert.False(t, defaultPrimary.HardDeleteEnabled())
+		defaultSnap := defaultPrimary.SnapshotStream()
+		require.NotNil(t, defaultSnap)
+		assert.False(t, defaultSnap.HardDeleteEnabled(), "hard_delete must default to false")
+
+		hardPrimary := baseStream(StreamMetadata{
+			StreamName:          "orders",
+			AppendMode:          &appendTrue,
+			DestinationDatabase: "raw_cdc",
+			HardDelete:          true, // ignored when append_mode=true
+			SnapshotTarget: &SnapshotTarget{
+				Enabled:             true,
+				DestinationDatabase: "raw_cdc_current",
+				HardDelete:          true,
+			},
+		})
+		assert.False(t, hardPrimary.HardDeleteEnabled(), "append_mode=true stream must never enable hard_delete")
+		hardSnap := hardPrimary.SnapshotStream()
+		require.NotNil(t, hardSnap)
+		assert.True(t, hardSnap.HardDeleteEnabled(), "snapshot_target.hard_delete=true must propagate to SnapshotStream")
+
+		upsertHard := baseStream(StreamMetadata{
+			StreamName: "orders",
+			AppendMode: &appendFalse,
+			HardDelete: true,
+		})
+		assert.True(t, upsertHard.HardDeleteEnabled(), "direct upsert stream with hard_delete=true must enable hard_delete")
+	})
+
+	t.Run("GetStreamsDelta detects hard_delete changes on upsert and snapshot_target streams", func(t *testing.T) {
+		mkCatalog := func(meta StreamMetadata) *Catalog {
+			cs := baseStream(meta)
+			return &Catalog{
+				Streams: []*ConfiguredStream{cs},
+				SelectedStreams: map[string][]StreamMetadata{
+					"shop": {meta},
+				},
+			}
+		}
+
+		oldUpsert := mkCatalog(StreamMetadata{StreamName: "orders", AppendMode: &appendFalse, HardDelete: false})
+		newUpsert := mkCatalog(StreamMetadata{StreamName: "orders", AppendMode: &appendFalse, HardDelete: true})
+		delta := GetStreamsDelta(oldUpsert, newUpsert, Iceberg)
+		assert.Len(t, delta.Streams, 1)
+		// Parquet cannot upsert, so hard_delete change produces no delta there.
+		assert.Empty(t, GetStreamsDelta(oldUpsert, newUpsert, Parquet).Streams)
+
+		oldSnap := mkCatalog(StreamMetadata{
+			StreamName:     "orders",
+			AppendMode:     &appendTrue,
+			SnapshotTarget: &SnapshotTarget{Enabled: true, DestinationDatabase: "cur", HardDelete: false},
+		})
+		newSnap := mkCatalog(StreamMetadata{
+			StreamName:     "orders",
+			AppendMode:     &appendTrue,
+			SnapshotTarget: &SnapshotTarget{Enabled: true, DestinationDatabase: "cur", HardDelete: true},
+		})
+		assert.Len(t, GetStreamsDelta(oldSnap, newSnap, Iceberg).Streams, 1)
+	})
 }

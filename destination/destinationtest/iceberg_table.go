@@ -427,8 +427,14 @@ func (m *MemoryIndex) Commit(batch *types.StreamIndexThread, snapshotID *int64) 
 	if m.Rows == nil {
 		m.Rows = map[string]types.RowLocation{}
 	}
-	return batch.Range(func(id string, location types.RowLocation) error {
+	if err := batch.Range(func(id string, location types.RowLocation) error {
 		m.Rows[id] = location
+		return nil
+	}); err != nil {
+		return err
+	}
+	return batch.RangeDeletes(func(id string) error {
+		delete(m.Rows, id)
 		return nil
 	})
 }

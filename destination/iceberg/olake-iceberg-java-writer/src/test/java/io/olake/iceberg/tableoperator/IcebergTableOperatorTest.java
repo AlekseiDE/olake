@@ -227,4 +227,142 @@ class IcebergTableOperatorTest {
         assertNotEquals(0L, s2, "truncate commit must return new snapshot id so caller can checkpoint rebuilt index");
         assertEquals(Map.of("1", "u:after_v2", "2", "c:second"), readLiveRows(posTable));
     }
+
+    private RecordWrapper makePosDeleteRecord(Table t, String id, String val, String deleteFilePath, long deletePosition) {
+        GenericRecord rec = GenericRecord.create(t.schema());
+        rec.setField("_olake_id", id);
+        rec.setField("_op_type", "d");
+        rec.setField("val", val);
+        return new RecordWrapper(rec, Operation.DELETE, deleteFilePath, deletePosition);
+    }
+
+    @Test
+    @DisplayName("hard delete in equality mode physically removes rows (delete-only batch) and allows re-insert of same PK")
+    void hardDeleteEqualityMode(@TempDir Path tempDir) throws Exception {
+        Table eqTable = createUpsertTable(tempDir.resolve("hd_eq"), 2);
+        IcebergTableOperator op = new IcebergTableOperator(true, DeleteMode.EQUALITY, "_olake_id", false);
+
+        // Sync 1: insert 2 rows
+        op.addToTablePerSchema("t1", eqTable, List.of(
+                makeRecord(eqTable, "1", "c", "alpha", Operation.CREATE),
+                makeRecord(eqTable, "2", "c", "beta", Operation.CREATE)));
+        long s1 = op.commitThread("t1", "{\"id\":\"t1\",\"state\":\"{\\\"pos\\\":1}\"}", eqTable, null, false);
+        assertNotEquals(0L, s1);
+        assertEquals(Map.of("1", "c:alpha", "2", "c:beta"), readLiveRows(eqTable));
+
+        // Sync 2: delete-only batch hard-deleting id=1 (equality mode passes baseSnapshotId=null)
+        op.addToTablePerSchema("t2", eqTable, List.of(
+                makeRecord(eqTable, "1", "d", "alpha", Operation.DELETE)));
+        op.commitThread("t2", "{\"id\":\"t2\",\"state\":\"{\\\"pos\\\":2}\"}", eqTable, null, false);
+        eqTable.refresh();
+        long s2 = eqTable.currentSnapshot().snapshotId();
+        assertNotEquals(s1, s2);
+        assertEquals(Map.of("2", "c:beta"), readLiveRows(eqTable), "hard-deleted row must not leave a tombstone");
+
+        // Sync 3: re-insert id=1 and verify it is visible
+        op.addToTablePerSchema("t3", eqTable, List.of(
+                makeRecord(eqTable, "1", "c", "alpha_reborn", Operation.CREATE)));
+        op.commitThread("t3", "{\"id\":\"t3\",\"state\":\"{\\\"pos\\\":3}\"}", eqTable, null, false);
+        eqTable.refresh();
+        long s3 = eqTable.currentSnapshot().snapshotId();
+        assertNotEquals(s2, s3);
+        assertEquals(Map.of("1", "c:alpha_reborn", "2", "c:beta"), readLiveRows(eqTable));
+
+        // Sync 4: insert id=3 then hard-delete id=3 in the same batch; delete id=2 then re-insert id=2 in same batch
+        op.addToTablePerSchema("t4", eqTable, List.of(
+                makeRecord(eqTable, "3", "c", "ephemeral", Operation.CREATE),
+                makeRecord(eqTable, "3", "d", "ephemeral", Operation.DELETE),
+                makeRecord(eqTable, "2", "d", "beta", Operation.DELETE),
+                makeRecord(eqTable, "2", "c", "beta_reborn", Operation.CREATE)));
+        op.commitThread("t4", "{\"id\":\"t4\",\"state\":\"{\\\"pos\\\":4}\"}", eqTable, null, false);
+        eqTable.refresh();
+        long s4 = eqTable.currentSnapshot().snapshotId();
+        assertNotEquals(s3, s4);
+        assertEquals(Map.of("1", "c:alpha_reborn", "2", "c:beta_reborn"), readLiveRows(eqTable));
+    }
+
+    @Test
+    @DisplayName("hard delete in positional mode skips non-written deletes in FilePositionMap, supports delete-only batches, and supports PK re-insert")
+    void hardDeletePositionModeAndRunTracking(@TempDir Path tempDir) throws Exception {
+        Table posTable = createUpsertTable(tempDir.resolve("hd_pos"), 2);
+        IcebergTableOperator op = new IcebergTableOperator(true, DeleteMode.POSITION, "_olake_id", false);
+
+        // Sync 1: insert 2 rows and capture exact file/position locations
+        List<io.olake.iceberg.rpc.RecordIngest.FilePositionMap> maps1 = op.addToTablePerSchema("t1", posTable, List.of(
+                makeRecord(posTable, "1", "c", "alpha", Operation.CREATE),
+                makeRecord(posTable, "2", "c", "beta", Operation.CREATE)));
+        assertEquals(1, maps1.size());
+        String f1 = maps1.get(0).getFilePath();
+        assertEquals(1, maps1.get(0).getRangesCount());
+        assertEquals(0, maps1.get(0).getRanges(0).getBatchStartIdx());
+        assertEquals(0L, maps1.get(0).getRanges(0).getStartPosition());
+        assertEquals(2, maps1.get(0).getRanges(0).getCount());
+        long s1 = op.commitThread("t1", "{\"id\":\"t1\",\"state\":\"{\\\"pos\\\":1}\"}", posTable, null, false);
+        assertNotEquals(0L, s1);
+
+        // Sync 2: mixed batch [insert id=3 (idx 0), hard-delete id=1 (idx 1), insert id=4 (idx 2)]
+        // Hard-delete MUST NOT claim a position or merge idx 0 and idx 2 into one contiguous batch run.
+        List<io.olake.iceberg.rpc.RecordIngest.FilePositionMap> maps2 = op.addToTablePerSchema("t2", posTable, List.of(
+                makeRecord(posTable, "3", "c", "gamma", Operation.CREATE),
+                makePosDeleteRecord(posTable, "1", "alpha", f1, 0L),
+                makeRecord(posTable, "4", "c", "delta", Operation.CREATE)));
+        assertEquals(1, maps2.size());
+        assertEquals(2, maps2.get(0).getRangesCount(), "hard delete at idx 1 must split position map into two runs");
+        assertEquals(0, maps2.get(0).getRanges(0).getBatchStartIdx());
+        assertEquals(0L, maps2.get(0).getRanges(0).getStartPosition());
+        assertEquals(1, maps2.get(0).getRanges(0).getCount());
+        assertEquals(2, maps2.get(0).getRanges(1).getBatchStartIdx());
+        assertEquals(1L, maps2.get(0).getRanges(1).getStartPosition());
+        assertEquals(1, maps2.get(0).getRanges(1).getCount());
+        long s2 = op.commitThread("t2", "{\"id\":\"t2\",\"state\":\"{\\\"pos\\\":2}\"}", posTable, s1, false);
+        assertNotEquals(0L, s2);
+        assertEquals(Map.of("2", "c:beta", "3", "c:gamma", "4", "c:delta"), readLiveRows(posTable));
+
+        // Sync 3: delete-only batch hard-deleting id=2 (must return empty position maps and leave no tombstone)
+        List<io.olake.iceberg.rpc.RecordIngest.FilePositionMap> maps3 = op.addToTablePerSchema("t3", posTable, List.of(
+                makePosDeleteRecord(posTable, "2", "beta", f1, 1L)));
+        assertTrue(maps3.isEmpty(), "delete-only hard-delete batch must emit no data FilePositionMaps");
+        long s3 = op.commitThread("t3", "{\"id\":\"t3\",\"state\":\"{\\\"pos\\\":3}\"}", posTable, s2, false);
+        assertNotEquals(0L, s3);
+        assertEquals(Map.of("3", "c:gamma", "4", "c:delta"), readLiveRows(posTable));
+
+        // Sync 4: re-insert previously hard-deleted PK id=1 + insert+hard-delete id=5 in the same batch
+        List<io.olake.iceberg.rpc.RecordIngest.FilePositionMap> maps4 = op.addToTablePerSchema("t4", posTable, List.of(
+                makeRecord(posTable, "1", "c", "alpha_reborn", Operation.CREATE),
+                makeRecord(posTable, "5", "c", "ephemeral", Operation.CREATE),
+                makeRecord(posTable, "5", "d", "ephemeral", Operation.DELETE)));
+        assertEquals(1, maps4.size());
+        assertEquals(1, maps4.get(0).getRangesCount());
+        assertEquals(2, maps4.get(0).getRanges(0).getCount());
+        long s4 = op.commitThread("t4", "{\"id\":\"t4\",\"state\":\"{\\\"pos\\\":4}\"}", posTable, s3, false);
+        assertNotEquals(0L, s4);
+        assertEquals(Map.of("1", "c:alpha_reborn", "3", "c:gamma", "4", "c:delta"), readLiveRows(posTable));
+    }
+
+    @Test
+    @DisplayName("default keepDeletes=true preserves soft-delete tombstone row in equality and positional modes")
+    void softDeleteDefaultKeepsTombstone(@TempDir Path tempDir) throws Exception {
+        // Equality mode default
+        Table eqTable = createUpsertTable(tempDir.resolve("sd_eq"), 2);
+        IcebergTableOperator eqOp = new IcebergTableOperator(true, DeleteMode.EQUALITY, "_olake_id");
+        eqOp.addToTablePerSchema("t1", eqTable, List.of(
+                makeRecord(eqTable, "1", "c", "alpha", Operation.CREATE)));
+        eqOp.commitThread("t1", "{\"id\":\"t1\",\"state\":\"{\\\"pos\\\":1}\"}", eqTable, null, false);
+        eqOp.addToTablePerSchema("t2", eqTable, List.of(
+                makeRecord(eqTable, "1", "d", "alpha", Operation.DELETE)));
+        eqOp.commitThread("t2", "{\"id\":\"t2\",\"state\":\"{\\\"pos\\\":2}\"}", eqTable, null, false);
+        assertEquals(Map.of("1", "d:alpha"), readLiveRows(eqTable));
+
+        // Positional mode default
+        Table posTable = createUpsertTable(tempDir.resolve("sd_pos"), 2);
+        IcebergTableOperator posOp = new IcebergTableOperator(true, DeleteMode.POSITION, "_olake_id");
+        List<io.olake.iceberg.rpc.RecordIngest.FilePositionMap> maps = posOp.addToTablePerSchema("t1", posTable, List.of(
+                makeRecord(posTable, "1", "c", "alpha", Operation.CREATE)));
+        long s1 = posOp.commitThread("t1", "{\"id\":\"t1\",\"state\":\"{\\\"pos\\\":1}\"}", posTable, null, false);
+        List<io.olake.iceberg.rpc.RecordIngest.FilePositionMap> delMaps = posOp.addToTablePerSchema("t2", posTable, List.of(
+                makePosDeleteRecord(posTable, "1", "alpha", maps.get(0).getFilePath(), 0L)));
+        assertEquals(1, delMaps.size(), "soft delete must still record tombstone row position");
+        posOp.commitThread("t2", "{\"id\":\"t2\",\"state\":\"{\\\"pos\\\":2}\"}", posTable, s1, false);
+        assertEquals(Map.of("1", "d:alpha"), readLiveRows(posTable));
+    }
 }

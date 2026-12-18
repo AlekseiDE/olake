@@ -67,6 +67,10 @@ func (m *mockLegacyIndex) Commit(batch *types.StreamIndexThread, _ *int64) error
 		m.rows[k] = loc
 		return nil
 	})
+	_ = batch.RangeDeletes(func(k string) error {
+		delete(m.rows, k)
+		return nil
+	})
 	return nil
 }
 func (m *mockLegacyIndex) LastCommittedSnapshot() (int64, error) { return 10, nil }

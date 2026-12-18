@@ -332,6 +332,12 @@ func (s *ConfiguredStream) AppendModeEnabled() bool {
 	return s.defaultStreamProperties().AppendMode
 }
 
+// HardDeleteEnabled reports whether CDC deletes remove rows physically instead of writing
+// soft-delete tombstone rows (_op_type = "d"). Applies only in upsert mode; defaults to false.
+func (s *ConfiguredStream) HardDeleteEnabled() bool {
+	return s != nil && !s.AppendModeEnabled() && s.StreamMetadata.HardDelete
+}
+
 // GetUpdateType returns the stream's delete format. An omitted (nil) update_type follows
 // the stream's default_stream_properties. Kafka discover defaults that to positional so
 // upsert (no create vs update) does not fall through to equality; an explicit dv is kept.
@@ -434,6 +440,7 @@ func (s *ConfiguredStream) SnapshotStream() *ConfiguredStream {
 	snapMeta.SnapshotTarget = nil
 	snapMeta.PartitionRegex = st.PartitionRegex
 	snapMeta.UpdateType = st.UpdateType
+	snapMeta.HardDelete = st.HardDelete
 
 	primaryDB := s.GetDestinationDatabase(nil)
 	primaryTable := s.GetDestinationTable()

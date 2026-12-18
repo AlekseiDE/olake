@@ -891,6 +891,9 @@ type IcebergPayload_Metadata struct {
 	// COMMIT: when true, atomically removes all pre-existing rows in the table before applying
 	// any files staged in this commit (CDC TRUNCATE TABLE).
 	TruncateTable bool `protobuf:"varint,13,opt,name=truncate_table,json=truncateTable,proto3" json:"truncate_table,omitempty"`
+	// GET_OR_CREATE_TABLE: when true in upsert mode, CDC deletes remove the row without
+	// writing a soft-delete tombstone (_op_type = "d"). Defaults to false (stock soft delete).
+	HardDelete    bool `protobuf:"varint,14,opt,name=hard_delete,json=hardDelete,proto3" json:"hard_delete,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1005,6 +1008,13 @@ func (x *IcebergPayload_Metadata) GetDeclareIdentifierFields() bool {
 func (x *IcebergPayload_Metadata) GetTruncateTable() bool {
 	if x != nil {
 		return x.TruncateTable
+	}
+	return false
+}
+
+func (x *IcebergPayload_Metadata) GetHardDelete() bool {
+	if x != nil {
+		return x.HardDelete
 	}
 	return false
 }
@@ -2169,11 +2179,11 @@ var File_records_ingest_proto protoreflect.FileDescriptor
 
 const file_records_ingest_proto_rawDesc = "" +
 	"\n" +
-	"\x14records_ingest.proto\x12\x14io.olake.iceberg.rpc\"\xac\x0e\n" +
+	"\x14records_ingest.proto\x12\x14io.olake.iceberg.rpc\"\xcd\x0e\n" +
 	"\x0eIcebergPayload\x12D\n" +
 	"\x04type\x18\x01 \x01(\x0e20.io.olake.iceberg.rpc.IcebergPayload.PayloadTypeR\x04type\x12I\n" +
 	"\bmetadata\x18\x02 \x01(\v2-.io.olake.iceberg.rpc.IcebergPayload.MetadataR\bmetadata\x12H\n" +
-	"\arecords\x18\x03 \x03(\v2..io.olake.iceberg.rpc.IcebergPayload.IceRecordR\arecords\x1a\x87\x05\n" +
+	"\arecords\x18\x03 \x03(\v2..io.olake.iceberg.rpc.IcebergPayload.IceRecordR\arecords\x1a\xa8\x05\n" +
 	"\bMetadata\x12&\n" +
 	"\x0fdest_table_name\x18\x01 \x01(\tR\rdestTableName\x12\x1b\n" +
 	"\tthread_id\x18\x02 \x01(\tR\bthreadId\x12.\n" +
@@ -2188,7 +2198,9 @@ const file_records_ingest_proto_rawDesc = "" +
 	"\vdelete_mode\x18\v \x01(\x0e2/.io.olake.iceberg.rpc.IcebergPayload.DeleteModeR\n" +
 	"deleteMode\x12:\n" +
 	"\x19declare_identifier_fields\x18\f \x01(\bR\x17declareIdentifierFields\x12%\n" +
-	"\x0etruncate_table\x18\r \x01(\bR\rtruncateTableB\x13\n" +
+	"\x0etruncate_table\x18\r \x01(\bR\rtruncateTable\x12\x1f\n" +
+	"\vhard_delete\x18\x0e \x01(\bR\n" +
+	"hardDeleteB\x13\n" +
 	"\x11_identifier_fieldB\x13\n" +
 	"\x11_base_snapshot_id\x1a:\n" +
 	"\vSchemaField\x12\x19\n" +

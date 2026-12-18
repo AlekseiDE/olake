@@ -97,6 +97,7 @@ func (i *Iceberg) Setup(ctx context.Context, stream types.StreamInterface, _ any
 	}
 
 	upsertMode := isUpsertMode(stream, options.Backfill)
+	hardDelete := upsertMode && stream.Self() != nil && stream.Self().HardDeleteEnabled()
 	deleteMode := stream.GetUpdateType()
 
 	// Row-identity column, sent even where the catalog forbids declaring it.
@@ -115,6 +116,7 @@ func (i *Iceberg) Setup(ctx context.Context, stream types.StreamInterface, _ any
 			Upsert:                  upsertMode,
 			DeleteMode:              protoDeleteMode(deleteMode),
 			PartitionFields:         icebergPartFields,
+			HardDelete:              hardDelete,
 		},
 	}
 

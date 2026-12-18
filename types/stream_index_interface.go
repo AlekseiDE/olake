@@ -21,7 +21,8 @@ type StreamIndex interface {
 
 // streamIndexChange is one pending mutation.
 type streamIndexChange struct {
-	loc RowLocation
+	loc     RowLocation
+	deleted bool
 }
 
 // StreamIndexThread buffers the index changes of a single writer thread until the destination commit happens
@@ -57,11 +58,20 @@ func (b *StreamIndexThread) Put(key string, loc RowLocation) {
 	b.changes[key] = streamIndexChange{loc: loc}
 }
 
+// Delete marks key as removed in this batch. Subsequent Lookup calls return not-found without
+// falling back to the persistent index, and Commit removes key from the persistent store.
+func (b *StreamIndexThread) Delete(key string) {
+	b.changes[key] = streamIndexChange{deleted: true}
+}
+
 // Lookup resolves key against this batch's pending changes first, so a row
 // written moments ago by the same thread resolves to where it is about to land
 // rather than to the stale location the last sync committed.
 func (b *StreamIndexThread) Lookup(key string) (RowLocation, bool, error) {
 	if change, pending := b.changes[key]; pending {
+		if change.deleted {
+			return RowLocation{}, false, nil
+		}
 		return change.loc, true, nil
 	}
 	if b.truncated || b.index == nil {
@@ -70,10 +80,26 @@ func (b *StreamIndexThread) Lookup(key string) (RowLocation, bool, error) {
 	return b.index.Lookup(key)
 }
 
-// Range hands every pending change to fn, stopping at the first error.
+// Range hands every pending live location change to fn, stopping at the first error.
 func (b *StreamIndexThread) Range(fn func(key string, loc RowLocation) error) error {
 	for key, change := range b.changes {
+		if change.deleted {
+			continue
+		}
 		if err := fn(key, change.loc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RangeDeletes hands every pending key deletion to fn, stopping at the first error.
+func (b *StreamIndexThread) RangeDeletes(fn func(key string) error) error {
+	for key, change := range b.changes {
+		if !change.deleted {
+			continue
+		}
+		if err := fn(key); err != nil {
 			return err
 		}
 	}

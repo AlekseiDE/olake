@@ -858,3 +858,70 @@ func TestPebbleIndexClose(t *testing.T) {
 		})
 	}
 }
+
+func TestPebbleIndex_Delete(t *testing.T) {
+	t.Run("delete blocks fallback during batch and removes key from PebbleDB across reopen", func(t *testing.T) {
+		useIndexDirForPebbleTest(t)
+		stream := newStreamForPebbleTest("public", "orders")
+		index := openPebbleIndexForTest(t, stream)
+
+		seedRows := map[string]types.RowLocation{
+			"1": {FilePath: "s3://lake/orders/f1.parquet", Position: 0},
+			"2": {FilePath: "s3://lake/orders/f1.parquet", Position: 1},
+		}
+		commitPebbleRowsForTest(t, index, seedRows, new(int64(10)))
+
+		// Delete-only batch targeting key "1"
+		batch := types.NewStreamIndexThread(index)
+		loc, found, err := batch.Lookup("1")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, seedRows["1"], loc)
+
+		batch.Delete("1")
+		_, found, err = batch.Lookup("1")
+		require.NoError(t, err)
+		assert.False(t, found, "deleted key must not fall back to PebbleDB during batch")
+
+		// Key "1" is still in PebbleDB until Commit runs
+		_, foundInDB, err := index.Lookup("1")
+		require.NoError(t, err)
+		assert.True(t, foundInDB)
+
+		require.NoError(t, index.Commit(batch, new(int64(11))))
+		assertPebbleIndexHoldsForTest(t, index, map[string]types.RowLocation{"2": seedRows["2"]}, []string{"1"}, 11)
+
+		// Verify deletion survives Close + Reopen
+		require.NoError(t, index.Close())
+		reopened := openPebbleIndexForTest(t, stream)
+		t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+		assertPebbleIndexHoldsForTest(t, reopened, map[string]types.RowLocation{"2": seedRows["2"]}, []string{"1"}, 11)
+	})
+
+	t.Run("delete then re-insert in same batch persists new location, put then delete removes key", func(t *testing.T) {
+		useIndexDirForPebbleTest(t)
+		stream := newStreamForPebbleTest("public", "orders")
+		index := openPebbleIndexForTest(t, stream)
+		t.Cleanup(func() { require.NoError(t, index.Close()) })
+
+		commitPebbleRowsForTest(t, index, map[string]types.RowLocation{
+			"1": {FilePath: "s3://lake/orders/f1.parquet", Position: 0},
+		}, new(int64(1)))
+
+		batch := types.NewStreamIndexThread(index)
+		// Delete committed key "1", then re-insert at new location in same batch
+		batch.Delete("1")
+		_, found, err := batch.Lookup("1")
+		require.NoError(t, err)
+		assert.False(t, found)
+		newLoc := types.RowLocation{FilePath: "s3://lake/orders/f2.parquet", Position: 0}
+		batch.Put("1", newLoc)
+
+		// Insert key "2", then delete it in same batch
+		batch.Put("2", types.RowLocation{FilePath: "s3://lake/orders/f2.parquet", Position: 1})
+		batch.Delete("2")
+
+		require.NoError(t, index.Commit(batch, new(int64(2))))
+		assertPebbleIndexHoldsForTest(t, index, map[string]types.RowLocation{"1": newLoc}, []string{"2"}, 2)
+	})
+}
