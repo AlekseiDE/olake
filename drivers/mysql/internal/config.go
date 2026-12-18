@@ -26,6 +26,7 @@ type Config struct {
 	MaxThreads       int               `json:"max_threads"`
 	RetryCount       int               `json:"backoff_retry_count"`
 	SSHConfig        *utils.SSHConfig  `json:"ssh_config"`
+	ZeroDateAsNull   bool              `json:"zero_date_as_null,omitempty"`
 }
 
 type CDC struct {

@@ -286,7 +286,95 @@ func (m *MySQL) dataTypeConverter(value interface{}, columnType string) (interfa
 	}
 
 	olakeType := typeutils.ExtractAndMapColumnType(columnType, m.typeMapping)
+	if m.config != nil && m.config.ZeroDateAsNull && isMySQLTemporalType(olakeType) && isMySQLZeroDate(value) {
+		return nil, typeutils.ErrNullValue
+	}
 	return typeutils.ReformatValue(olakeType, value)
+}
+
+func isMySQLTemporalType(olakeType types.DataType) bool {
+	switch olakeType.ValueType() {
+	case types.Date, types.DateTime, types.Timestamp, types.TimestampMilli, types.TimestampMicro, types.TimestampNano:
+		return true
+	default:
+		return false
+	}
+}
+
+// isMySQLZeroDate reports whether value represents a MySQL zero date/datetime/timestamp
+// across both JDBC (go-sql-driver/mysql raw []byte or time.Time when parseTime=true)
+// and binlog CDC (go-mysql formatted strings).
+func isMySQLZeroDate(value interface{}) bool {
+	switch v := value.(type) {
+	case []byte:
+		return isMySQLZeroDateString(string(v))
+	case string:
+		return isMySQLZeroDateString(v)
+	case *string:
+		return v != nil && isMySQLZeroDateString(*v)
+	case time.Time:
+		return v.IsZero() || v.Year() < 1
+	case *time.Time:
+		return v != nil && (v.IsZero() || v.Year() < 1)
+	case sql.NullTime:
+		return v.Valid && (v.Time.IsZero() || v.Time.Year() < 1)
+	case *sql.NullTime:
+		return v != nil && v.Valid && (v.Time.IsZero() || v.Time.Year() < 1)
+	case mysql.NullTime:
+		return v.Valid && (v.Time.IsZero() || v.Time.Year() < 1)
+	case *mysql.NullTime:
+		return v != nil && v.Valid && (v.Time.IsZero() || v.Time.Year() < 1)
+	case *any:
+		return v != nil && isMySQLZeroDate(*v)
+	default:
+		return false
+	}
+}
+
+// isMySQLZeroDateString matches MySQL zero date/datetime/timestamp strings
+// ("0000-00-00", "0000-00-00 00:00:00", "0000-00-00 00:00:00.000000", and
+// zero-in-date forms like "0000-01-01" or "2024-00-00"). Valid dates such as
+// "0001-01-01" or "1970-01-01" return false.
+func isMySQLZeroDateString(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < 10 || s[4] != '-' || s[7] != '-' {
+		return false
+	}
+	if !isAllDigits(s[0:4]) || !isAllDigits(s[5:7]) || !isAllDigits(s[8:10]) {
+		return false
+	}
+	if s[0:4] != "0000" && s[5:7] != "00" && s[8:10] != "00" {
+		return false
+	}
+	if len(s) == 10 {
+		return true
+	}
+	if len(s) < 19 || (s[10] != ' ' && s[10] != 'T') || s[13] != ':' || s[16] != ':' {
+		return false
+	}
+	if !isAllDigits(s[11:13]) || !isAllDigits(s[14:16]) || !isAllDigits(s[17:19]) {
+		return false
+	}
+	rest := s[19:]
+	if rest == "" || rest == "Z" {
+		return true
+	}
+	if strings.HasSuffix(rest, "Z") {
+		rest = rest[:len(rest)-1]
+	}
+	return len(rest) >= 2 && rest[0] == '.' && isAllDigits(rest[1:])
+}
+
+func isAllDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // unsignedDecimals returns the stream's UNSIGNED DECIMAL columns, from the column types the binlog schema cache
