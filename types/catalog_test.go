@@ -2177,6 +2177,38 @@ func TestLogCatalog(t *testing.T) {
 				},
 			},
 		},
+		{
+			// a stream in a new namespace takes the old prefix; each non-ascii rune becomes one underscore
+			name: "existing prefixed user: a new namespace is reformatted into the destination database",
+			discovered: []*Stream{
+				{Name: "users", Namespace: "public", Schema: oldSchema(), DefaultStreamProperties: defaults},
+				{Name: "orders", Namespace: "café", Schema: oldSchema(), DefaultStreamProperties: defaults},
+			},
+			oldCatalog: &Catalog{
+				Streams: []*ConfiguredStream{
+					{Stream: &Stream{Name: "users", Namespace: "public", Schema: oldSchema(), DestinationDatabase: "olake:public", DestinationTable: "users"}},
+				},
+				SelectedStreams: map[string][]StreamMetadata{
+					"public": {{StreamName: "users", SelectedColumns: createSelectedColumns([]string{"id", "name"}, true)}},
+				},
+			},
+			expectedAvailable: []*ConfiguredStream{
+				{Stream: &Stream{Name: "orders", Namespace: "café", Schema: oldSchema(), DestinationDatabase: "olake:caf_"}},
+				{Stream: &Stream{Name: "users", Namespace: "public", Schema: oldSchema(), DestinationDatabase: "olake:public", DestinationTable: "users"}},
+			},
+			expectedSelected: map[string][]StreamMetadata{
+				"public": {{StreamName: "users", SelectedColumns: createSelectedColumns([]string{"id", "name"}, true)}},
+			},
+			expectedLegacy: &LegacyCatalog{
+				Streams: []*ConfiguredStream{
+					{Stream: &Stream{Name: "orders", Namespace: "café", Schema: oldSchema(), DestinationDatabase: "olake:caf_"}},
+					{Stream: &Stream{Name: "users", Namespace: "public", Schema: oldSchema(), DestinationDatabase: "olake:public", DestinationTable: "users"}},
+				},
+				SelectedStreams: map[string][]LegacyStreamMetadata{
+					"public": {{StreamName: "users", Normalization: true, UpdateType: string(UpdateTypeEquality), SelectedColumns: createSelectedColumns([]string{"id", "name"}, true)}},
+				},
+			},
+		},
 	}
 
 	for _, tc := range testCases {

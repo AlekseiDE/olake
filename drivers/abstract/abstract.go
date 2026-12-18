@@ -44,7 +44,7 @@ func NewCDCChange(stream types.StreamInterface, timestamp time.Time, kind string
 	}
 }
 
-type AbstractDriver struct { //nolint:gosec,revive
+type AbstractDriver struct { //nolint:revive
 	driver          DriverInterface
 	state           *types.State
 	GlobalConnGroup *utils.CxGroup

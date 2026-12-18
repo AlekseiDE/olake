@@ -2,12 +2,14 @@ package driver
 
 import (
 	"crypto/tls"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/datazip-inc/olake/constants"
 	"github.com/datazip-inc/olake/utils"
 	"github.com/datazip-inc/olake/utils/testutils"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 func TestConfig_URI(t *testing.T) {
@@ -165,6 +167,17 @@ func TestConfig_URI(t *testing.T) {
 			},
 			wantURI: "mongodb://user:pass@mongo.example.com:27017/?authSource=admin&readPreference=primary&replicaSet=rs0",
 		},
+		{
+			name: "iam authenticates through AWS without user credentials",
+			config: &Config{
+				Hosts:    []string{"mongo.example.com:27017"},
+				AuthDB:   "admin",
+				Username: "user",
+				Password: "pass",
+				UseIAM:   true,
+			},
+			wantURI: "mongodb://mongo.example.com:27017/?authMechanism=MONGODB-AWS&authSource=%24external",
+		},
 	}
 
 	for _, tt := range tests {
@@ -177,6 +190,32 @@ func TestConfig_URI(t *testing.T) {
 				if strings.Contains(got, s) {
 					t.Fatalf("URI() = %q, must not contain %q", got, s)
 				}
+			}
+		})
+	}
+}
+
+func TestApplyDefaultCompressors(t *testing.T) {
+	tests := []struct {
+		name   string
+		params map[string]string
+		want   []string
+	}{
+		{name: "defaults to snappy", want: []string{"snappy"}},
+		{name: "keeps the user's compressors", params: map[string]string{"compressors": "zstd,snappy"}, want: []string{"zstd", "snappy"}},
+		{name: "option name is case insensitive", params: map[string]string{"Compressors": "zlib"}, want: []string{"zlib"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := &Config{Hosts: []string{"mongo.example.com:27017"}, AuthDB: "admin", Username: "user", AdditionalParams: tt.params}
+			opts := options.Client().ApplyURI(config.URI())
+			if err := opts.Validate(); err != nil {
+				t.Fatalf("Validate() error = %v", err)
+			}
+			applyDefaultCompressors(opts)
+			if !slices.Equal(opts.Compressors, tt.want) {
+				t.Fatalf("Compressors = %v, want %v", opts.Compressors, tt.want)
 			}
 		})
 	}
@@ -321,6 +360,15 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expectErr: false,
 		},
+		{
+			name: "missing authdb",
+			config: &Config{
+				Hosts:    []string{"mongo.internal:27017"},
+				Database: "analytics",
+				Username: "appuser",
+			},
+			expectErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -359,7 +407,7 @@ type wantTLS struct {
 	serverName         string
 	minVersion         uint16
 	hasRootCAs         bool
-	hasVerifyPeerCert  bool
+	hasVerifyConn      bool
 	certCount          int
 }
 
@@ -402,7 +450,7 @@ func TestConfig_buildTLSConfig(t *testing.T) {
 				insecureSkipVerify: true,
 				minVersion:         tls.VersionTLS12,
 				hasRootCAs:         true,
-				hasVerifyPeerCert:  true,
+				hasVerifyConn:      true,
 			},
 		},
 		{
@@ -420,7 +468,7 @@ func TestConfig_buildTLSConfig(t *testing.T) {
 				insecureSkipVerify: true,
 				minVersion:         tls.VersionTLS12,
 				hasRootCAs:         true,
-				hasVerifyPeerCert:  true,
+				hasVerifyConn:      true,
 				certCount:          1,
 			},
 		},
@@ -434,10 +482,10 @@ func TestConfig_buildTLSConfig(t *testing.T) {
 				},
 			},
 			want: wantTLS{
-				serverName:        "",
-				minVersion:        tls.VersionTLS12,
-				hasRootCAs:        true,
-				hasVerifyPeerCert: false,
+				serverName:    "",
+				minVersion:    tls.VersionTLS12,
+				hasRootCAs:    true,
+				hasVerifyConn: false,
 			},
 		},
 		{
@@ -454,10 +502,10 @@ func TestConfig_buildTLSConfig(t *testing.T) {
 				},
 			},
 			want: wantTLS{
-				serverName:        "",
-				minVersion:        tls.VersionTLS12,
-				hasRootCAs:        true,
-				hasVerifyPeerCert: false,
+				serverName:    "",
+				minVersion:    tls.VersionTLS12,
+				hasRootCAs:    true,
+				hasVerifyConn: false,
 			},
 		},
 	}
@@ -498,11 +546,11 @@ func TestConfig_buildTLSConfig(t *testing.T) {
 			if !tt.want.hasRootCAs && got.RootCAs != nil {
 				t.Fatalf("expected no root CAs, got %#v", got.RootCAs)
 			}
-			if tt.want.hasVerifyPeerCert && got.VerifyPeerCertificate == nil {
+			if tt.want.hasVerifyConn && got.VerifyConnection == nil {
 				t.Fatalf("expected custom peer certificate verification")
 			}
-			if !tt.want.hasVerifyPeerCert && got.VerifyPeerCertificate != nil {
-				t.Fatalf("expected no custom VerifyPeerCertificate")
+			if !tt.want.hasVerifyConn && got.VerifyConnection != nil {
+				t.Fatalf("expected no custom VerifyConnection")
 			}
 			if len(got.Certificates) != tt.want.certCount {
 				t.Fatalf("len(Certificates) = %d, want %d", len(got.Certificates), tt.want.certCount)

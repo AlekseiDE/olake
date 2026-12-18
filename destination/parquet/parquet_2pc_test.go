@@ -4,27 +4,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"io"
 	"net/http"
-	"net/url"
 	"os"
-	"path"
 	"path/filepath"
-	"sort"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/awserr"
-	"github.com/aws/aws-sdk-go/aws/client/metadata"
-	"github.com/aws/aws-sdk-go/aws/request"
-	"github.com/aws/aws-sdk-go/service/s3"
-	"github.com/aws/aws-sdk-go/service/s3/s3iface"
-	"github.com/aws/aws-sdk-go/service/s3/s3manager"
 	"github.com/datazip-inc/olake/constants"
 	"github.com/datazip-inc/olake/destination"
+	"github.com/datazip-inc/olake/destination/destinationtest"
+	"github.com/datazip-inc/olake/destination/parquet/azure"
 	s3store "github.com/datazip-inc/olake/destination/parquet/s3"
 	"github.com/datazip-inc/olake/types"
 	"github.com/stretchr/testify/require"
@@ -51,17 +41,17 @@ func TestLoad2PCState(t *testing.T) {
 		prefix := p.backfillStagingPrefix(threadID)
 		stagingDir := strings.TrimSuffix(strings.TrimPrefix(prefix, p.stagingRootPrefix()), "/")
 		require.Len(t, stagingDir, sha256.Size*2)
-		store.put(prefix+"bucket_1/data.parquet", []byte("full-refresh"))
+		store.Put(prefix+"bucket_1/data.parquet", []byte("full-refresh"))
 		finishData, err := backfillFinishState(threadID)
 		require.NoError(t, err)
-		store.put(prefix+parquet2PCFinishFile, finishData)
+		store.Put(prefix+parquet2PCFinishFile, finishData)
 
 		state, err := p.load2PCState(ctx)
 		require.NoError(t, err)
 		require.Contains(t, state.FullRefreshCommittedIDs, threadID)
 		require.True(t, *state.DedupInserts)
-		require.Equal(t, []byte("full-refresh"), store.get(p.store.ObjectKey(p.basePath+"/bucket_1/data.parquet")))
-		require.Empty(t, store.keys(prefix))
+		require.Equal(t, []byte("full-refresh"), store.Get(p.store.ObjectKey(p.basePath+"/bucket_1/data.parquet")))
+		require.Empty(t, store.Keys(prefix))
 	})
 
 	// A finished shared commit restores its data and CDC/incremental checkpoint.
@@ -70,37 +60,37 @@ func TestLoad2PCState(t *testing.T) {
 		expected := &types.MetadataState{State: `{"lsn":"1/20"}`}
 		finishData, _, err := streamFinishState(expected)
 		require.NoError(t, err)
-		store.put(p.stagingObjectKey("bucket_1/data.parquet"), []byte("cdc"))
-		store.put(p.sharedFinishObjectKey(), finishData)
+		store.Put(p.stagingObjectKey("bucket_1/data.parquet"), []byte("cdc"))
+		store.Put(p.sharedFinishObjectKey(), finishData)
 
 		state, err := p.load2PCState(ctx)
 		require.NoError(t, err)
 		require.Equal(t, expected, state)
-		require.Equal(t, []byte("cdc"), store.get(p.store.ObjectKey(p.basePath+"/bucket_1/data.parquet")))
-		require.Empty(t, store.keys(p.stagingRootPrefix()))
+		require.Equal(t, []byte("cdc"), store.Get(p.store.ObjectKey(p.basePath+"/bucket_1/data.parquet")))
+		require.Empty(t, store.Keys(p.stagingRootPrefix()))
 	})
 
 	// Full-refresh staging without finish.json is not committed and is discarded.
 	t.Run("deletes unfinished full refresh staging", func(t *testing.T) {
 		p, store := testS3Parquet(t, "current-thread", true)
 		prefix := p.backfillStagingPrefix("failed-thread")
-		store.put(prefix+"orphan.parquet", []byte("incomplete"))
+		store.Put(prefix+"orphan.parquet", []byte("incomplete"))
 
 		state, err := p.load2PCState(ctx)
 		require.NoError(t, err)
 		require.Nil(t, state)
-		require.Empty(t, store.keys(prefix))
+		require.Empty(t, store.Keys(prefix))
 	})
 
 	// Shared staging without finish.json is not committed and is discarded.
 	t.Run("deletes unfinished shared staging", func(t *testing.T) {
 		p, store := testS3Parquet(t, "cdc-thread", false)
-		store.put(p.stagingObjectKey("orphan.parquet"), []byte("incomplete"))
+		store.Put(p.stagingObjectKey("orphan.parquet"), []byte("incomplete"))
 
 		state, err := p.load2PCState(ctx)
 		require.NoError(t, err)
 		require.Nil(t, state)
-		require.Empty(t, store.keys(p.stagingRootPrefix()))
+		require.Empty(t, store.Keys(p.stagingRootPrefix()))
 	})
 
 	// Recovery promotes only objects that remain after an interrupted copy.
@@ -109,22 +99,22 @@ func TestLoad2PCState(t *testing.T) {
 		expected := &types.MetadataState{ID: "incremental-thread", State: `{"cursor":30}`}
 		finishData, _, err := streamFinishState(expected)
 		require.NoError(t, err)
-		store.put(p.store.ObjectKey(p.basePath+"/bucket_1/already-promoted.parquet"), []byte("first"))
-		store.put(p.stagingObjectKey("bucket_2/remaining.parquet"), []byte("second"))
-		store.put(p.sharedFinishObjectKey(), finishData)
+		store.Put(p.store.ObjectKey(p.basePath+"/bucket_1/already-promoted.parquet"), []byte("first"))
+		store.Put(p.stagingObjectKey("bucket_2/remaining.parquet"), []byte("second"))
+		store.Put(p.sharedFinishObjectKey(), finishData)
 
 		state, err := p.load2PCState(ctx)
 		require.NoError(t, err)
 		require.Equal(t, expected, state)
-		require.Equal(t, []byte("first"), store.get(p.store.ObjectKey(p.basePath+"/bucket_1/already-promoted.parquet")))
-		require.Equal(t, []byte("second"), store.get(p.store.ObjectKey(p.basePath+"/bucket_2/remaining.parquet")))
-		require.Empty(t, store.keys(p.stagingRootPrefix()))
+		require.Equal(t, []byte("first"), store.Get(p.store.ObjectKey(p.basePath+"/bucket_1/already-promoted.parquet")))
+		require.Equal(t, []byte("second"), store.Get(p.store.ObjectKey(p.basePath+"/bucket_2/remaining.parquet")))
+		require.Empty(t, store.Keys(p.stagingRootPrefix()))
 	})
 
 	// Malformed finish metadata stops recovery instead of discarding staged data.
 	t.Run("rejects invalid finish state", func(t *testing.T) {
 		p, store := testS3Parquet(t, "invalid-thread", false)
-		store.put(p.sharedFinishObjectKey(), []byte("{"))
+		store.Put(p.sharedFinishObjectKey(), []byte("{"))
 
 		_, err := p.load2PCState(ctx)
 		require.ErrorContains(t, err, "failed to unmarshal parquet 2pc finish state")
@@ -151,7 +141,7 @@ func TestStagingPaths(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p, _ := testS3Parquet(t, "thread", tt.backfill)
-			setStorePrefix(p, "root")
+			setStorePrefix(t, p, "root")
 
 			require.Equal(t, tt.expectedPrefix, p.currentStagingPrefix())
 			require.Equal(t, tt.expectedPrefix+"partition/data.parquet", p.stagingObjectKey("partition/data.parquet"))
@@ -191,6 +181,30 @@ func TestCloseCommits2PCState(t *testing.T) {
 				DedupInserts:            &dedupInserts,
 			},
 			expectedFiles: 1,
+		},
+		// Each chunk's ID joins those of the chunks committed before it.
+		{
+			name:          "second chunk of a full refresh",
+			threadID:      "second-chunk",
+			backfill:      true,
+			writeRecord:   true,
+			existingState: &types.MetadataState{FullRefreshCommittedIDs: []string{"first-chunk"}},
+			expectedState: &types.MetadataState{
+				FullRefreshCommittedIDs: []string{"first-chunk", "second-chunk"},
+				DedupInserts:            &dedupInserts,
+			},
+			expectedFiles: 1,
+		},
+		// A chunk whose cleanup failed is committed again by the recovery, under the same ID.
+		{
+			name:          "chunk committed before",
+			threadID:      "first-chunk",
+			backfill:      true,
+			existingState: &types.MetadataState{FullRefreshCommittedIDs: []string{"first-chunk"}},
+			expectedState: &types.MetadataState{
+				FullRefreshCommittedIDs: []string{"first-chunk"},
+				DedupInserts:            &dedupInserts,
+			},
 		},
 		// Incremental state is updated without dropping full-refresh progress.
 		{
@@ -289,7 +303,7 @@ func TestCloseCommits2PCState(t *testing.T) {
 			require.NoError(t, readErr)
 			require.Equal(t, tt.expectedState, state)
 			require.Equal(t, tt.expectedFiles, testFinalParquetObjects(p, store))
-			require.Empty(t, store.keys(p.stagingRootPrefix()))
+			require.Empty(t, store.Keys(p.stagingRootPrefix()))
 			if p.tempDir != "" {
 				require.NoDirExists(t, p.tempDir)
 			}
@@ -311,7 +325,7 @@ func TestCloseCommitsRolledFiles(t *testing.T) {
 	require.NoError(t, p.Close(ctx, state))
 
 	require.Equal(t, len(records), testFinalParquetObjects(p, store))
-	require.Empty(t, store.keys(p.stagingRootPrefix()))
+	require.Empty(t, store.Keys(p.stagingRootPrefix()))
 	metadata, err := p.readMetadata(ctx)
 	require.NoError(t, err)
 	require.Equal(t, state, metadata)
@@ -323,14 +337,14 @@ func TestCloseResolvesSharedStagingBeforeUpload(t *testing.T) {
 	// Unfinished staging from an earlier writer is discarded before the shared prefix is reused.
 	t.Run("discards unfinished staging", func(t *testing.T) {
 		p, store := testS3Parquet(t, "next-cdc-thread", false)
-		store.put(p.stagingObjectKey("orphan.parquet"), []byte("incomplete"))
+		store.Put(p.stagingObjectKey("orphan.parquet"), []byte("incomplete"))
 		require.NoError(t, p.Write(ctx, []types.RawRecord{testRawRecord()}))
 
 		state := &types.MetadataState{State: `{"lsn":"1/30"}`}
 		require.NoError(t, p.Close(ctx, state))
-		require.Nil(t, store.get(p.store.ObjectKey(p.basePath+"/orphan.parquet")))
+		require.Nil(t, store.Get(p.store.ObjectKey(p.basePath+"/orphan.parquet")))
 		require.Equal(t, 1, testFinalParquetObjects(p, store))
-		require.Empty(t, store.keys(p.stagingRootPrefix()))
+		require.Empty(t, store.Keys(p.stagingRootPrefix()))
 	})
 
 	// Finished staging is rolled forward before the next parallel checkpoint is committed.
@@ -339,8 +353,8 @@ func TestCloseResolvesSharedStagingBeforeUpload(t *testing.T) {
 		previous := &types.MetadataState{ID: "reader-1", State: `{"consumer_group_id":"group","partition_0":10}`}
 		finishData, _, err := streamFinishState(previous)
 		require.NoError(t, err)
-		store.put(p.stagingObjectKey("reader-1.parquet"), []byte("reader-1"))
-		store.put(p.sharedFinishObjectKey(), finishData)
+		store.Put(p.stagingObjectKey("reader-1.parquet"), []byte("reader-1"))
+		store.Put(p.sharedFinishObjectKey(), finishData)
 		require.NoError(t, p.Write(ctx, []types.RawRecord{testRawRecord()}))
 
 		current := &types.MetadataState{ID: "reader-2", State: `{"consumer_group_id":"group","partition_1":20}`}
@@ -355,70 +369,87 @@ func TestCloseResolvesSharedStagingBeforeUpload(t *testing.T) {
 			"partition_1":       json.Number("20"),
 		}, testMetadataStateMap(t, state))
 		require.Equal(t, 2, testFinalParquetObjects(p, store))
-		require.Empty(t, store.keys(p.stagingRootPrefix()))
+		require.Empty(t, store.Keys(p.stagingRootPrefix()))
 	})
 }
 
 func TestCloseRecoveryBoundaries(t *testing.T) {
 	ctx := context.Background()
 	tests := []struct {
-		name            string
-		fail            func(p *Parquet, store *memoryS3)
-		expectCommitted bool
+		name     string
+		backfill bool
+		fail     func(p *Parquet, store *destinationtest.Bucket)
+		// expectCheckpoint is whether the failed close got as far as the table's checkpoint.
+		expectCheckpoint bool
+		expectCommitted  bool
 	}{
 		// Upload failures occur before finish.json and remain uncommitted.
 		{
 			name: "during upload",
-			fail: func(p *Parquet, store *memoryS3) {
-				store.failNext(memoryS3Put, p.stagingObjectKey(p.pendingDataFiles()[0].relativePath))
+			fail: func(p *Parquet, store *destinationtest.Bucket) {
+				store.FailNext(http.MethodPut, p.stagingObjectKey(p.pendingDataFiles()[0].relativePath))
 			},
 		},
 		// finish.json is the boundary between discard and roll-forward recovery.
 		{
 			name: "before finish",
-			fail: func(p *Parquet, store *memoryS3) {
-				store.failNext(memoryS3Put, p.sharedFinishObjectKey())
+			fail: func(p *Parquet, store *destinationtest.Bucket) {
+				store.FailNext(http.MethodPut, p.sharedFinishObjectKey())
 			},
 		},
 		// Promotion can resume from the remaining staged objects.
 		{
 			name: "during promotion",
-			fail: func(p *Parquet, store *memoryS3) {
-				store.failNext(memoryS3Copy, p.stagingObjectKey(p.pendingDataFiles()[0].relativePath))
+			fail: func(p *Parquet, store *destinationtest.Bucket) {
+				store.FailNext(destinationtest.Copy, p.stagingObjectKey(p.pendingDataFiles()[0].relativePath))
+			},
+			expectCommitted: true,
+		},
+		// A full-refresh chunk counts as committed only once its data is in the table.
+		{
+			name:     "during promotion of a full refresh",
+			backfill: true,
+			fail: func(p *Parquet, store *destinationtest.Bucket) {
+				store.FailNext(destinationtest.Copy, p.stagingObjectKey(p.pendingDataFiles()[0].relativePath))
 			},
 			expectCommitted: true,
 		},
 		// A completed promotion can recreate metadata from finish.json.
 		{
 			name: "during metadata commit",
-			fail: func(p *Parquet, store *memoryS3) {
-				store.failNext(memoryS3Put, p.metadataObjectKey())
+			fail: func(p *Parquet, store *destinationtest.Bucket) {
+				store.FailNext(http.MethodPut, p.metadataObjectKey())
 			},
 			expectCommitted: true,
 		},
 		// Cleanup failure leaves finish.json available for an idempotent replay.
 		{
 			name: "during staging cleanup",
-			fail: func(p *Parquet, store *memoryS3) {
-				store.failNext(memoryS3Delete, p.sharedFinishObjectKey())
+			fail: func(p *Parquet, store *destinationtest.Bucket) {
+				store.FailNext(http.MethodDelete, p.sharedFinishObjectKey())
 			},
-			expectCommitted: true,
+			expectCheckpoint: true,
+			expectCommitted:  true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			p, store := testS3Parquet(t, "incremental-thread", false)
+			p, store := testS3Parquet(t, "incremental-thread", tt.backfill)
 			require.NoError(t, p.Write(ctx, []types.RawRecord{testRawRecord()}))
 			tt.fail(p, store)
 
 			expected := &types.MetadataState{ID: "incremental-thread", State: `{"cursor":30}`}
+			if tt.backfill {
+				expected = &types.MetadataState{FullRefreshCommittedIDs: []string{"incremental-thread"}, DedupInserts: new(true)}
+			}
 			require.Error(t, p.Close(ctx, expected))
+			require.Equal(t, tt.expectCheckpoint, store.Get(p.metadataObjectKey()) != nil, "the checkpoint follows the data")
 
-			recovery := testS3ParquetWithStore(t, store, "next-thread", false)
+			recovery := testS3ParquetWithStore(t, store, "next-thread", tt.backfill)
 			state, err := recovery.load2PCState(ctx)
 			require.NoError(t, err)
-			require.Empty(t, store.keys(recovery.stagingRootPrefix()))
+			require.Empty(t, store.Keys(recovery.stagingRootPrefix()))
 			if tt.expectCommitted {
 				require.Equal(t, expected, state)
 				require.Equal(t, 1, testFinalParquetObjects(recovery, store))
@@ -436,32 +467,32 @@ func TestDeleteStagingPreservesFinishOnFailure(t *testing.T) {
 	prefix := p.currentStagingPrefix()
 	dataKey := p.stagingObjectKey("partition/data.parquet")
 	finishKey := p.sharedFinishObjectKey()
-	store.put(dataKey, []byte("data"))
-	store.put(finishKey, []byte(`{"state":"checkpoint"}`))
-	store.failNext(memoryS3Delete, dataKey)
+	store.Put(dataKey, []byte("data"))
+	store.Put(finishKey, []byte(`{"state":"checkpoint"}`))
+	store.FailNext(http.MethodDelete, dataKey)
 
 	// Failed data cleanup must leave the recovery marker intact.
 	require.Error(t, p.deleteStagingPrefix(ctx, prefix))
-	require.NotNil(t, store.get(dataKey))
-	require.NotNil(t, store.get(finishKey))
+	require.NotNil(t, store.Get(dataKey))
+	require.NotNil(t, store.Get(finishKey))
 
 	require.NoError(t, p.deleteStagingPrefix(ctx, prefix))
-	require.Empty(t, store.keys(prefix))
+	require.Empty(t, store.Keys(prefix))
 }
 
 func TestS3OperationsUseConfiguredPrefix(t *testing.T) {
 	ctx := context.Background()
 	p, store := testS3Parquet(t, "incremental-thread", false)
-	setStorePrefix(p, "allowed/path")
+	setStorePrefix(t, p, "allowed/path")
 	require.NoError(t, p.Write(ctx, []types.RawRecord{testRawRecord()}))
 
 	expected := &types.MetadataState{ID: "incremental-thread", State: `{"cursor":30}`}
-	store.failNext(memoryS3Copy, p.stagingObjectKey(p.pendingDataFiles()[0].relativePath))
+	store.FailNext(destinationtest.Copy, p.stagingObjectKey(p.pendingDataFiles()[0].relativePath))
 	require.Error(t, p.Close(ctx, expected))
 	testRequirePrefix(t, store, "allowed/path/")
 
 	recovery := testS3ParquetWithStore(t, store, "next-thread", false)
-	setStorePrefix(recovery, "allowed/path")
+	setStorePrefix(t, recovery, "allowed/path")
 	state, err := recovery.load2PCState(ctx)
 	require.NoError(t, err)
 	require.Equal(t, expected, state)
@@ -481,7 +512,7 @@ func TestCloseCancellationDoesNotStageFiles(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, p.Close(ctx, &types.MetadataState{State: `{"lsn":"1/20"}`}), context.Canceled)
 
-	require.Empty(t, store.keys(p.stagingRootPrefix()))
+	require.Empty(t, store.Keys(p.stagingRootPrefix()))
 	require.Zero(t, testFinalParquetObjects(p, store))
 	require.NoDirExists(t, p.tempDir)
 }
@@ -492,8 +523,9 @@ func TestCommitMetadataMergesParallelKafkaCheckpoints(t *testing.T) {
 	second := testS3ParquetWithStore(t, store, "reader-2", false)
 
 	require.NoError(t, first.Write(ctx, []types.RawRecord{testRawRecord()}))
+	// An offset past 2^53 loses its last digits in a float64.
 	require.NoError(t, first.Close(ctx, &types.MetadataState{
-		State: `{"consumer_group_id":"group","partition_0":10}`,
+		State: `{"consumer_group_id":"group","partition_0":9007199254740993}`,
 	}))
 	require.NoError(t, second.Write(ctx, []types.RawRecord{testRawRecord()}))
 	require.NoError(t, second.Close(ctx, &types.MetadataState{
@@ -504,37 +536,37 @@ func TestCommitMetadataMergesParallelKafkaCheckpoints(t *testing.T) {
 	require.NoError(t, err)
 	checkpoint := testMetadataStateMap(t, state)
 	require.Equal(t, "group", checkpoint["consumer_group_id"])
-	require.Equal(t, json.Number("10"), checkpoint["partition_0"])
+	require.Equal(t, json.Number("9007199254740993"), checkpoint["partition_0"])
 	require.Equal(t, json.Number("20"), checkpoint["partition_1"])
 	require.Equal(t, 2, testFinalParquetObjects(second, store))
-	require.Empty(t, store.keys(second.stagingRootPrefix()))
+	require.Empty(t, store.Keys(second.stagingRootPrefix()))
 }
 
 func TestDropStreamsRemoves2PCState(t *testing.T) {
 	p, store := testS3Parquet(t, "incremental-thread", false)
-	setStorePrefix(p, "root")
+	setStorePrefix(t, p, "root")
 	p.config.S3Endpoint = "storage.googleapis.com"
 	p.basePath = filepath.Join(p.stream.GetDestinationDatabase(nil), p.stream.GetDestinationTable())
 
 	tablePrefix := p.store.ObjectKey(p.basePath) + "/"
-	store.put(tablePrefix+"data.parquet", []byte("table-data"))
-	store.put(p.metadataObjectKey(), []byte(`{"state":"checkpoint"}`))
-	store.put(p.stagingObjectKey("staged.parquet"), []byte("staged-data"))
-	store.put(p.sharedFinishObjectKey(), []byte(`{"state":"checkpoint"}`))
+	store.Put(tablePrefix+"data.parquet", []byte("table-data"))
+	store.Put(p.metadataObjectKey(), []byte(`{"state":"checkpoint"}`))
+	store.Put(p.stagingObjectKey("staged.parquet"), []byte("staged-data"))
+	store.Put(p.sharedFinishObjectKey(), []byte(`{"state":"checkpoint"}`))
 
 	siblingKey := p.store.ObjectKey(p.basePath + "_backup/data.parquet")
-	store.put(siblingKey, []byte("sibling-data"))
+	store.Put(siblingKey, []byte("sibling-data"))
 
 	require.NoError(t, p.DropStreams(context.Background(), []types.StreamInterface{p.stream}))
-	require.Empty(t, store.keys(tablePrefix))
-	require.Equal(t, []byte("sibling-data"), store.get(siblingKey))
+	require.Empty(t, store.Keys(tablePrefix))
+	require.Equal(t, []byte("sibling-data"), store.Get(siblingKey))
 }
 
 func TestAzureStagingPaths(t *testing.T) {
 	p, _ := testAzureParquet(t, "thread", false)
-	setStorePrefix(p, "root")
+	setStorePrefix(t, p, "root")
 
-	require.Equal(t, "azure", p.store.(*memoryStore).kind)
+	require.Equal(t, "azure", storeKind(p.store))
 	require.Equal(t, "root/namespace/table/_olake_2pc/", p.currentStagingPrefix())
 	require.Equal(t, "root/namespace/table/_olake_2pc/partition/data.parquet", p.stagingObjectKey("partition/data.parquet"))
 	require.Equal(t, "root/namespace/table/_olake_2pc/finish.json", p.sharedFinishObjectKey())
@@ -544,16 +576,16 @@ func TestAzureStagingPaths(t *testing.T) {
 func TestAzureOperationsUseConfiguredPrefix(t *testing.T) {
 	ctx := context.Background()
 	p, store := testAzureParquet(t, "incremental-thread", false)
-	setStorePrefix(p, "allowed/path")
+	setStorePrefix(t, p, "allowed/path")
 	require.NoError(t, p.Write(ctx, []types.RawRecord{testRawRecord()}))
 
 	expected := &types.MetadataState{ID: "incremental-thread", State: `{"cursor":30}`}
-	store.failNext(memoryS3Copy, p.stagingObjectKey(p.pendingDataFiles()[0].relativePath))
+	store.FailNext(destinationtest.Copy, p.stagingObjectKey(p.pendingDataFiles()[0].relativePath))
 	require.Error(t, p.Close(ctx, expected))
 	testRequirePrefix(t, store, "allowed/path/")
 
 	recovery := testAzureParquetWithStore(t, store, "next-thread", false)
-	setStorePrefix(recovery, "allowed/path")
+	setStorePrefix(t, recovery, "allowed/path")
 	state, err := recovery.load2PCState(ctx)
 	require.NoError(t, err)
 	require.Equal(t, expected, state)
@@ -563,21 +595,21 @@ func TestAzureOperationsUseConfiguredPrefix(t *testing.T) {
 
 func TestAzureDropStreamsRemoves2PCState(t *testing.T) {
 	p, store := testAzureParquet(t, "incremental-thread", false)
-	setStorePrefix(p, "root")
+	setStorePrefix(t, p, "root")
 	p.basePath = filepath.Join(p.stream.GetDestinationDatabase(nil), p.stream.GetDestinationTable())
 
 	tablePrefix := p.store.ObjectKey(p.basePath) + "/"
-	store.put(tablePrefix+"data.parquet", []byte("table-data"))
-	store.put(p.metadataObjectKey(), []byte(`{"state":"checkpoint"}`))
-	store.put(p.stagingObjectKey("staged.parquet"), []byte("staged-data"))
-	store.put(p.sharedFinishObjectKey(), []byte(`{"state":"checkpoint"}`))
+	store.Put(tablePrefix+"data.parquet", []byte("table-data"))
+	store.Put(p.metadataObjectKey(), []byte(`{"state":"checkpoint"}`))
+	store.Put(p.stagingObjectKey("staged.parquet"), []byte("staged-data"))
+	store.Put(p.sharedFinishObjectKey(), []byte(`{"state":"checkpoint"}`))
 
 	siblingKey := p.store.ObjectKey(p.basePath + "_backup/data.parquet")
-	store.put(siblingKey, []byte("sibling-data"))
+	store.Put(siblingKey, []byte("sibling-data"))
 
 	require.NoError(t, p.DropStreams(context.Background(), []types.StreamInterface{p.stream}))
-	require.Empty(t, store.keys(tablePrefix))
-	require.Equal(t, []byte("sibling-data"), store.get(siblingKey))
+	require.Empty(t, store.Keys(tablePrefix))
+	require.Equal(t, []byte("sibling-data"), store.Get(siblingKey))
 }
 
 func TestAzureLoad2PCStateMissingMetadata(t *testing.T) {
@@ -602,334 +634,64 @@ func TestLocalCloseKeepsExistingBehavior(t *testing.T) {
 	require.NoDirExists(t, filepath.Join(localPath, p.basePath, parquet2PCDir))
 }
 
-type memoryS3 struct {
-	s3iface.S3API
-	mu       sync.Mutex
-	objects  map[string][]byte
-	failures map[string]error
-}
-
-func (m *memoryS3) listOutput(prefix string) *s3.ListObjectsOutput {
-	keys := m.keys(prefix)
-	objects := make([]*s3.Object, 0, len(keys))
-	for _, key := range keys {
-		objects = append(objects, &s3.Object{Key: aws.String(key)})
-	}
-	return &s3.ListObjectsOutput{Contents: objects, IsTruncated: aws.Bool(false)}
-}
-
-func (m *memoryS3) ListObjectsWithContext(_ aws.Context, input *s3.ListObjectsInput, _ ...request.Option) (*s3.ListObjectsOutput, error) {
-	return m.listOutput(aws.StringValue(input.Prefix)), nil
-}
-
-func (m *memoryS3) ListObjectsRequest(input *s3.ListObjectsInput) (*request.Request, *s3.ListObjectsOutput) {
-	out := m.listOutput(aws.StringValue(input.Prefix))
-	op := &request.Operation{Name: "ListObjects", HTTPMethod: "GET", HTTPPath: "/"}
-	req := request.New(aws.Config{}, metadata.ClientInfo{}, request.Handlers{}, nil, op, input, out)
-	req.Handlers.Send.Clear()
-	req.Handlers.Unmarshal.Clear()
-	req.Handlers.UnmarshalMeta.Clear()
-	req.Handlers.Validate.Clear()
-	req.Handlers.Send.PushBack(func(r *request.Request) {
-		listed := m.listOutput(aws.StringValue(input.Prefix))
-		*out = *listed
-		r.HTTPResponse = &http.Response{StatusCode: 200, Body: http.NoBody}
-	})
-	return req, out
-}
-
-func (m *memoryS3) DeleteObjectsWithContext(_ aws.Context, input *s3.DeleteObjectsInput, _ ...request.Option) (*s3.DeleteObjectsOutput, error) {
-	if input.Delete == nil {
-		return &s3.DeleteObjectsOutput{}, nil
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, obj := range input.Delete.Objects {
-		delete(m.objects, aws.StringValue(obj.Key))
-	}
-	return &s3.DeleteObjectsOutput{}, nil
-}
-
-func newMemoryS3() *memoryS3 {
-	return &memoryS3{
-		objects:  make(map[string][]byte),
-		failures: make(map[string]error),
-	}
-}
-
-func (m *memoryS3) PutObjectWithContext(_ aws.Context, input *s3.PutObjectInput, _ ...request.Option) (*s3.PutObjectOutput, error) {
-	key := aws.StringValue(input.Key)
-	if err := m.failure(memoryS3Put, key); err != nil {
-		return nil, err
-	}
-	data, err := io.ReadAll(input.Body)
-	if err != nil {
-		return nil, err
-	}
-	m.put(key, data)
-	return &s3.PutObjectOutput{}, nil
-}
-
-func (m *memoryS3) GetObjectWithContext(_ aws.Context, input *s3.GetObjectInput, _ ...request.Option) (*s3.GetObjectOutput, error) {
-	data := m.get(aws.StringValue(input.Key))
-	if data == nil {
-		return nil, awserr.New(s3.ErrCodeNoSuchKey, "object not found", nil)
-	}
-	return &s3.GetObjectOutput{Body: io.NopCloser(strings.NewReader(string(data)))}, nil
-}
-
-func (m *memoryS3) ListObjectsPagesWithContext(_ aws.Context, input *s3.ListObjectsInput, fn func(*s3.ListObjectsOutput, bool) bool, _ ...request.Option) error {
-	keys := m.keys(aws.StringValue(input.Prefix))
-	objects := make([]*s3.Object, 0, len(keys))
-	for _, key := range keys {
-		objects = append(objects, &s3.Object{Key: aws.String(key)})
-	}
-	fn(&s3.ListObjectsOutput{Contents: objects}, true)
-	return nil
-}
-
-func (m *memoryS3) CopyObjectWithContext(_ aws.Context, input *s3.CopyObjectInput, _ ...request.Option) (*s3.CopyObjectOutput, error) {
-	source := strings.TrimPrefix(aws.StringValue(input.CopySource), aws.StringValue(input.Bucket)+"/")
-	source, err := url.PathUnescape(source)
-	if err != nil {
-		return nil, err
-	}
-	if err := m.failure(memoryS3Copy, source); err != nil {
-		return nil, err
-	}
-	data := m.get(source)
-	if data == nil {
-		return nil, awserr.New(s3.ErrCodeNoSuchKey, "copy source not found", nil)
-	}
-	m.put(aws.StringValue(input.Key), data)
-	return &s3.CopyObjectOutput{}, nil
-}
-
-func (m *memoryS3) DeleteObjectWithContext(_ aws.Context, input *s3.DeleteObjectInput, _ ...request.Option) (*s3.DeleteObjectOutput, error) {
-	key := aws.StringValue(input.Key)
-	if err := m.failure(memoryS3Delete, key); err != nil {
-		return nil, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.objects, key)
-	return &s3.DeleteObjectOutput{}, nil
-}
-
-const (
-	memoryS3Put    = "put"
-	memoryS3Copy   = "copy"
-	memoryS3Delete = "delete"
-)
-
-func (m *memoryS3) failNext(operation, key string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.failures[operation+":"+key] = awserr.New("TestFailure", "injected s3 failure", nil)
-}
-
-func (m *memoryS3) failure(operation, key string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	failureKey := operation + ":" + key
-	err := m.failures[failureKey]
-	delete(m.failures, failureKey)
-	return err
-}
-
-func (m *memoryS3) put(key string, data []byte) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.objects[key] = append([]byte(nil), data...)
-}
-
-func (m *memoryS3) get(key string) []byte {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	data, exists := m.objects[key]
-	if !exists {
-		return nil
-	}
-	return append([]byte(nil), data...)
-}
-
-func (m *memoryS3) keys(prefix string) []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var keys []string
-	for key := range m.objects {
-		if strings.HasPrefix(key, prefix) {
-			keys = append(keys, key)
-		}
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-type memoryUploader struct {
-	store *memoryS3
-}
-
-func (u *memoryUploader) Upload(input *s3manager.UploadInput, _ ...func(*s3manager.Uploader)) (*s3manager.UploadOutput, error) {
-	return u.UploadWithContext(context.Background(), input)
-}
-
-func (u *memoryUploader) UploadWithContext(_ aws.Context, input *s3manager.UploadInput, _ ...func(*s3manager.Uploader)) (*s3manager.UploadOutput, error) {
-	key := aws.StringValue(input.Key)
-	if err := u.store.failure(memoryS3Put, key); err != nil {
-		return nil, err
-	}
-	data, err := io.ReadAll(input.Body)
-	if err != nil {
-		return nil, err
-	}
-	u.store.put(key, data)
-	return &s3manager.UploadOutput{}, nil
-}
-
-func testS3Parquet(t *testing.T, threadID string, backfill bool) (*Parquet, *memoryS3) {
+// testS3Parquet is a writer on a MinIO bucket of the test's own.
+func testS3Parquet(t *testing.T, threadID string, backfill bool) (*Parquet, *destinationtest.Bucket) {
 	t.Helper()
-	store := newMemoryS3()
+	store := destinationtest.NewS3Bucket(t)
 	return testS3ParquetWithStore(t, store, threadID, backfill), store
 }
 
-func testS3ParquetWithStore(t *testing.T, store *memoryS3, threadID string, backfill bool) *Parquet {
+func testS3ParquetWithStore(t *testing.T, store *destinationtest.Bucket, threadID string, backfill bool) *Parquet {
 	t.Helper()
-	cfg := &Config{Path: filepath.Join(t.TempDir(), "cache"), Bucket: "bucket"}
+	return testParquet(t, s3Config(store), threadID, backfill)
+}
+
+// testAzureParquet is a writer on an Azurite container of the test's own.
+func testAzureParquet(t *testing.T, threadID string, backfill bool) (*Parquet, *destinationtest.Bucket) {
+	t.Helper()
+	store := destinationtest.NewAzureContainer(t)
+	return testAzureParquetWithStore(t, store, threadID, backfill), store
+}
+
+func testAzureParquetWithStore(t *testing.T, store *destinationtest.Bucket, threadID string, backfill bool) *Parquet {
+	t.Helper()
+	return testParquet(t, azureConfig(store), threadID, backfill)
+}
+
+func testParquet(t *testing.T, cfg *Config, threadID string, backfill bool) *Parquet {
+	t.Helper()
+	cfg.Path = filepath.Join(t.TempDir(), "cache")
+	store, err := newObjectStore(cfg)
+	require.NoError(t, err)
 	return &Parquet{
 		config:           cfg,
 		options:          &destination.Options{ThreadID: threadID, Backfill: backfill},
 		stream:           testConfiguredStream(),
 		basePath:         filepath.Join("namespace", "table"),
 		partitionedFiles: make(map[string][]*FileMetadata),
-		store:            s3store.NewWithClient(store, &memoryUploader{store: store}, "bucket", cfg.Prefix),
+		store:            store,
 	}
 }
 
-func setStorePrefix(p *Parquet, prefix string) {
+func setStorePrefix(t *testing.T, p *Parquet, prefix string) {
+	t.Helper()
 	switch s := p.store.(type) {
 	case *s3store.Store:
 		p.config.Prefix = prefix
 		p.store = s.WithPrefix(prefix)
-	case *memoryStore:
-		if s.kind == "azure" {
-			p.config.AzurePath = prefix
-		} else {
-			p.config.Prefix = prefix
-		}
-		s.prefix = strings.Trim(prefix, "/")
+	case *azure.Store:
+		p.config.AzurePath = prefix
+		store, err := newObjectStore(p.config)
+		require.NoError(t, err)
+		p.store = store
 	}
 }
 
-type memoryStore struct {
-	kind   string
-	prefix string
-	inner  *memoryS3
-}
-
-func (m *memoryStore) ObjectKey(relativePath string) string {
-	if m.prefix == "" {
-		return relativePath
-	}
-	return path.Join(m.prefix, relativePath)
-}
-
-func (m *memoryStore) Put(_ context.Context, key string, data []byte) error {
-	if err := m.inner.failure(memoryS3Put, key); err != nil {
-		return err
-	}
-	m.inner.put(key, data)
-	return nil
-}
-
-func (m *memoryStore) UploadFile(_ context.Context, key string, file *os.File) error {
-	if err := m.inner.failure(memoryS3Put, key); err != nil {
-		return err
-	}
-	data, err := io.ReadAll(file)
-	if err != nil {
-		return err
-	}
-	m.inner.put(key, data)
-	return nil
-}
-
-func (m *memoryStore) Get(_ context.Context, key string) ([]byte, error) {
-	data := m.inner.get(key)
-	if data == nil {
-		return nil, errObjectNotFound
-	}
-	return data, nil
-}
-
-func (m *memoryStore) List(_ context.Context, prefix string) ([]string, error) {
-	return m.inner.keys(prefix), nil
-}
-
-func (m *memoryStore) Copy(_ context.Context, srcKey, dstKey string) error {
-	if err := m.inner.failure(memoryS3Copy, srcKey); err != nil {
-		return err
-	}
-	data := m.inner.get(srcKey)
-	if data == nil {
-		return errObjectNotFound
-	}
-	m.inner.put(dstKey, data)
-	return nil
-}
-
-func (m *memoryStore) Delete(_ context.Context, key string) error {
-	if err := m.inner.failure(memoryS3Delete, key); err != nil {
-		return err
-	}
-	m.inner.mu.Lock()
-	defer m.inner.mu.Unlock()
-	delete(m.inner.objects, key)
-	return nil
-}
-
-func (m *memoryStore) DeletePrefix(ctx context.Context, prefix string) error {
-	for _, key := range m.inner.keys(prefix) {
-		if err := m.Delete(ctx, key); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func testAzureParquet(t *testing.T, threadID string, backfill bool) (*Parquet, *memoryS3) {
-	t.Helper()
-	store := newMemoryS3()
-	return testAzureParquetWithStore(t, store, threadID, backfill), store
-}
-
-func testAzureParquetWithStore(t *testing.T, store *memoryS3, threadID string, backfill bool) *Parquet {
-	t.Helper()
-	cfg := &Config{
-		Path:                    filepath.Join(t.TempDir(), "cache"),
-		AzureStorageAccountName: "account",
-		AzureStorageAccountKey:  "key",
-		AzureContainerName:      "container",
-	}
-	return &Parquet{
-		config:           cfg,
-		options:          &destination.Options{ThreadID: threadID, Backfill: backfill},
-		stream:           testConfiguredStream(),
-		basePath:         filepath.Join("namespace", "table"),
-		partitionedFiles: make(map[string][]*FileMetadata),
-		store: &memoryStore{
-			kind:   "azure",
-			prefix: cfg.AzurePath,
-			inner:  store,
-		},
-	}
-}
-
-func testWriteMetadata(t *testing.T, p *Parquet, store *memoryS3, state *types.MetadataState) {
+func testWriteMetadata(t *testing.T, p *Parquet, store *destinationtest.Bucket, state *types.MetadataState) {
 	t.Helper()
 	data, err := json.Marshal(state)
 	require.NoError(t, err)
-	store.put(p.metadataObjectKey(), data)
+	store.Put(p.metadataObjectKey(), data)
 }
 
 func testMetadataStateMap(t *testing.T, state *types.MetadataState) map[string]any {
@@ -944,19 +706,19 @@ func testMetadataStateMap(t *testing.T, state *types.MetadataState) map[string]a
 	return checkpoint
 }
 
-func testRequirePrefix(t *testing.T, store *memoryS3, prefix string) {
+func testRequirePrefix(t *testing.T, store *destinationtest.Bucket, prefix string) {
 	t.Helper()
-	keys := store.keys("")
+	keys := store.Keys("")
 	require.NotEmpty(t, keys)
 	for _, key := range keys {
 		require.Truef(t, strings.HasPrefix(key, prefix), "S3 key %q is outside configured prefix %q", key, prefix)
 	}
 }
 
-func testFinalParquetObjects(p *Parquet, store *memoryS3) int {
+func testFinalParquetObjects(p *Parquet, store *destinationtest.Bucket) int {
 	prefix := p.store.ObjectKey(p.basePath) + "/"
 	var count int
-	for _, key := range store.keys(prefix) {
+	for _, key := range store.Keys(prefix) {
 		if strings.Contains(key, "/"+parquet2PCDir+"/") {
 			continue
 		}

@@ -12,15 +12,16 @@ import (
 )
 
 const (
-	// maxCachedBytes is the memory all threads' cached values share, split equally: all of it for a thread
-	// alone, 128 MB / N with N, no minimum. Past its share a thread drops its oldest rows down to half the share,
-	// read back from the destination if needed.
-	maxCachedBytes = int64(128) * 1024 * 1024 // 128 MB
 	// cachedRowOverhead and cachedValueOverhead approximate what a cached row costs besides its id and value
 	// bytes: measured at about 400 bytes for a row of up to 8 values (Go 1.26).
 	cachedRowOverhead   = int64(384)
 	cachedValueOverhead = int64(24)
 )
+
+// maxCachedBytes is the memory all threads' cached values share, split equally: all of it for a thread
+// alone, 128 MB / N with N, no minimum. Past its share a thread drops its oldest rows down to half the share,
+// read back from the destination if needed.
+var maxCachedBytes = constants.SizeFromEnv(constants.UnavailableValuesCacheSizeTestEnv, int64(128)*1024*1024) // 128 MB
 
 // cachingThreads counts the threads that cache values; each keeps to maxCachedBytes / this count, so N
 // streams do not use N times the budget. An idle thread keeps its old share until its next batch trims it to the

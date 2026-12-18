@@ -170,6 +170,24 @@ func TestGetCommonAncestorType(t *testing.T) {
 			expected: Binary,
 		},
 		{
+			name:     "date and datetime meet at datetime",
+			t1:       Date,
+			t2:       DateTime,
+			expected: DateTime,
+		},
+		{
+			name:     "datetime and timestamptz meet at timestamptz",
+			t1:       DateTime,
+			t2:       TimestampMicro,
+			expected: TimestampMicro,
+		},
+		{
+			name:     "date and string meet at string",
+			t1:       Date,
+			t2:       String,
+			expected: String,
+		},
+		{
 			name:     "decimals of one scale meet at the wider precision",
 			t1:       DecimalOf(10, 2),
 			t2:       DecimalOf(12, 2),
@@ -507,6 +525,8 @@ func TestTypeSchemaJSONRoundTrip(t *testing.T) {
 	schema.AddTypes("Payload", false, Binary, Null)
 	schema.AddTypes("Hashes", false, FixedBinaryOf(16), FixedBinaryOf(32))
 	schema.AddTypes("Amount", false, DecimalOf(18, 4), Null)
+	schema.AddTypes("Born", false, Date, Null)
+	schema.AddTypes("Seen", false, DateTime)
 
 	data, err := json.Marshal(schema)
 	require.NoError(t, err)
@@ -561,6 +581,24 @@ func TestTypeSchemaJSONRoundTrip(t *testing.T) {
 		require.Equal(t, expected, prop.DataType(), column)
 	}
 	_, prop = preDecimal.GetProperty("Amount")
+	require.True(t, prop.Nullable())
+
+	for column, expected := range map[string]DataType{"Born": Date, "Seen": DateTime} {
+		found, prop := restored.GetProperty(column)
+		require.True(t, found, column)
+		require.Equal(t, expected, prop.DataType(), column)
+	}
+
+	// state 9 predates the wall-clock types, so both fall back to timestamptz
+	constants.LoadedStateVersion = 9
+	preTemporal := NewTypeSchema()
+	require.NoError(t, json.Unmarshal(data, preTemporal))
+	for column, expected := range map[string]DataType{"Amount": DecimalOf(18, 4), "Born": Timestamp, "Seen": Timestamp} {
+		found, prop := preTemporal.GetProperty(column)
+		require.True(t, found, column)
+		require.Equal(t, expected, prop.DataType(), column)
+	}
+	_, prop = preTemporal.GetProperty("Born")
 	require.True(t, prop.Nullable())
 }
 

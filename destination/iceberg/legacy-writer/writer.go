@@ -309,13 +309,24 @@ func toProtoFieldValue(iceType string, val any) (*proto.IcebergPayload_IceRecord
 			Value: &proto.IcebergPayload_IceRecord_FieldValue_DoubleValue{DoubleValue: v},
 		}, nil
 
-	case "timestamptz":
+	// a timestamp (without zone) column takes only Date and DateTime values, which hold their wall
+	// clock as UTC, so UnixMicro gives what either column stores
+	case "timestamptz", "timestamp":
 		t, err := typeutils.ReformatDate(val, true)
 		if err != nil {
-			return nil, fmt.Errorf("failed to reformat rawValue[%v] of type[%T] as timestamp value: %s", val, val, err)
+			return nil, fmt.Errorf("failed to reformat rawValue of type[%T] as timestamp value: %w", val, err)
 		}
 		return &proto.IcebergPayload_IceRecord_FieldValue{
 			Value: &proto.IcebergPayload_IceRecord_FieldValue_LongValue{LongValue: t.UnixMicro()},
+		}, nil
+
+	case "date":
+		t, err := typeutils.ReformatDate(val, true)
+		if err != nil {
+			return nil, fmt.Errorf("failed to reformat rawValue of type[%T] as date value: %w", val, err)
+		}
+		return &proto.IcebergPayload_IceRecord_FieldValue{
+			Value: &proto.IcebergPayload_IceRecord_FieldValue_IntValue{IntValue: typeutils.NewDate(t).EpochDays()},
 		}, nil
 
 	case "binary":
@@ -340,9 +351,14 @@ func toProtoFieldValue(iceType string, val any) (*proto.IcebergPayload_IceRecord
 				Value: &proto.IcebergPayload_IceRecord_FieldValue_BytesValue{BytesValue: b},
 			}, nil
 		}
+
+		str, ok := val.(string)
+		if !ok {
+			str = fmt.Sprintf("%v", val)
+		}
 		return &proto.IcebergPayload_IceRecord_FieldValue{
 			Value: &proto.IcebergPayload_IceRecord_FieldValue_StringValue{
-				StringValue: fmt.Sprintf("%v", val),
+				StringValue: str,
 			},
 		}, nil
 	}

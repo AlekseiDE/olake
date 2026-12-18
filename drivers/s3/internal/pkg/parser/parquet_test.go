@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -1394,6 +1395,192 @@ func TestParquetParser_FlatNullableColumns(t *testing.T) {
 		assert.Equal(t, w.opt, got[i]["opt"], "row %d opt (null alignment)", i)
 		assert.Equal(t, w.str, got[i]["str"], "row %d str (null alignment)", i)
 	}
+}
+
+func TestParquetParserInferSchema(t *testing.T) {
+	type intRow struct {
+		I32 int32 `parquet:"i32"`
+		I64 int64 `parquet:"i64"`
+	}
+	ints := []intRow{{I32: 1, I64: 2}}
+
+	testCases := []struct {
+		name    string
+		reader  io.Reader
+		want    map[string]types.DataType
+		wantErr string
+	}{
+		{
+			name:   "integer columns keep their width",
+			reader: parquetFile(t, ints),
+			want:   map[string]types.DataType{"i32": types.Int32, "i64": types.Int64},
+		},
+		{
+			name:    "a reader without random access fails",
+			reader:  bytes.NewBufferString("PAR1"),
+			wantErr: "parquet parser requires io.ReaderAt",
+		},
+		{
+			name:    "bytes that are not a parquet file fail",
+			reader:  bytes.NewReader([]byte("not a parquet file")),
+			wantErr: "failed to open parquet file",
+		},
+		{
+			name:    "a reader whose size cannot be found fails",
+			reader:  &seekFailingReader{Reader: parquetFile(t, ints), whence: io.SeekEnd},
+			wantErr: "failed to determine file size: seek refused",
+		},
+		{
+			name:    "a reader that cannot seek back to the start fails",
+			reader:  &seekFailingReader{Reader: parquetFile(t, ints), whence: io.SeekStart},
+			wantErr: "failed to seek to start: seek refused",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := types.NewStream("parquet", "parquet", nil)
+			_, err := NewParquetParser(ParquetConfig{}, stream).InferSchema(context.Background(), tc.reader)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.True(t, IsDecodeFailure(err), "a decode error must carry the decode marker")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, columnTypes(t, stream))
+		})
+	}
+}
+
+func TestParquetParserStreamRecords(t *testing.T) {
+	type decimalRow struct {
+		Amount [16]byte `parquet:"amount,decimal(2:38)"`
+	}
+	type flatRow struct {
+		ID   int64  `parquet:"id"`
+		Name string `parquet:"name"`
+	}
+	type item struct {
+		SKU string `parquet:"sku"`
+	}
+	type note struct {
+		Text string `parquet:"text"`
+	}
+	type orderRow struct {
+		ID    int64  `parquet:"id"`
+		Items []item `parquet:"items"`
+		Note  *note  `parquet:"note,optional"`
+	}
+	flat := []flatRow{{ID: 1, Name: "Alice"}, {ID: 2, Name: "Bob"}}
+	orders := []orderRow{{ID: 1, Items: []item{{SKU: "a"}, {SKU: "b"}}}}
+
+	testCases := []struct {
+		name string
+		// reader is the file the parser reads.
+		reader      io.Reader
+		canceled    bool
+		callbackErr error
+		want        []map[string]any
+		wantErr     string
+	}{
+		{
+			// big-endian two's complement of -12345: the set top bit marks it negative
+			name:   "negative fixed width decimal",
+			reader: parquetFile(t, []decimalRow{{Amount: [16]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xcf, 0xc7}}}),
+			want:   []map[string]any{{"amount": decimalAmount(t, "-123.45")}},
+		},
+		{
+			name:   "positive fixed width decimal",
+			reader: parquetFile(t, []decimalRow{{Amount: [16]byte{14: 0x30, 15: 0x39}}}),
+			want:   []map[string]any{{"amount": decimalAmount(t, "123.45")}},
+		},
+		{
+			name:   "a repeated struct keeps every element and a null optional struct is null",
+			reader: parquetFile(t, orders),
+			want: []map[string]any{
+				{"id": int64(1), "items": []any{map[string]any{"sku": "a"}, map[string]any{"sku": "b"}}, "note": nil},
+			},
+		},
+		{
+			name:    "a reader without random access fails",
+			reader:  bytes.NewBufferString("PAR1"),
+			wantErr: "parquet parser requires io.ReaderAt",
+		},
+		{
+			name:    "bytes that are not a parquet file fail",
+			reader:  bytes.NewReader([]byte("not a parquet file")),
+			wantErr: "failed to open parquet file",
+		},
+		{
+			name:     "a canceled context stops before the first row group",
+			reader:   parquetFile(t, flat),
+			canceled: true,
+			wantErr:  context.Canceled.Error(),
+		},
+		{
+			name:        "a callback error stops a flat file",
+			reader:      parquetFile(t, flat),
+			callbackErr: errWriterClosed,
+			wantErr:     "failed to read row group 0: failed to process record: writer closed",
+		},
+		{
+			name:        "a callback error stops a nested file",
+			reader:      parquetFile(t, orders),
+			callbackErr: errWriterClosed,
+			wantErr:     "failed to read row group 0: failed to process record: writer closed",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+			parser := NewParquetParser(ParquetConfig{}, types.NewStream("parquet", "parquet", nil))
+			records, err := streamedRecords(ctx, parser, tc.reader, tc.callbackErr)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.True(t, IsDecodeFailure(err), "a decode error must carry the decode marker")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.want, records)
+		})
+	}
+}
+
+// parquetFile writes rows into an in-memory parquet file; a schema option overrides the one T implies.
+func parquetFile[T any](t *testing.T, rows []T, options ...pq.WriterOption) *bytes.Reader {
+	t.Helper()
+	var buf bytes.Buffer
+	writer := pq.NewGenericWriter[T](&buf, options...)
+	_, err := writer.Write(rows)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	return bytes.NewReader(buf.Bytes())
+}
+
+// decimalAmount is the value the parser emits for a decimal(38,2) column holding text.
+func decimalAmount(t *testing.T, text string) typeutils.Decimal {
+	t.Helper()
+	amount, err := typeutils.ReformatDecimal(types.DecimalOf(38, 2), text)
+	require.NoError(t, err)
+	return amount
+}
+
+// seekFailingReader is a parquet file whose Seek fails for one whence, as a remote reader's can.
+type seekFailingReader struct {
+	*bytes.Reader
+	whence int
+}
+
+func (r *seekFailingReader) Seek(offset int64, whence int) (int64, error) {
+	if whence == r.whence {
+		return 0, errors.New("seek refused")
+	}
+	return r.Reader.Seek(offset, whence)
 }
 
 // BenchmarkStreamRecords measures decode throughput of the batched reader at several read

@@ -2,9 +2,12 @@ package abstract
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -17,6 +20,7 @@ import (
 	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils/errs"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -374,7 +378,9 @@ func TestDiscover(t *testing.T) {
 	testCases := []struct {
 		name               string
 		skipSchema         bool
+		streamNames        []types.StreamID
 		streamNamesErr     error
+		schemaErr          error
 		expectedNilStreams bool
 		expectedErr        bool
 		expectedCategory   errs.Category
@@ -407,11 +413,20 @@ func TestDiscover(t *testing.T) {
 			expectedCategory: errs.AuthFailed,
 			expectedCode:     "postgres.auth_failed",
 		},
+		// a ProduceSchema failure fails discover rather than dropping the stream, and keeps its cause
+		{
+			name:             "discover preserves a ProduceSchema cause",
+			streamNames:      []types.StreamID{{Namespace: "db", Name: "a"}},
+			schemaErr:        networkErr,
+			expectedErr:      true,
+			expectedCategory: errs.NetworkUnreachable,
+			expectedCode:     "connection_reset",
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			driver := NewAbstractDriver(ctx, stubDriver{typ: "postgres", streamNamesErr: tc.streamNamesErr})
+			driver := NewAbstractDriver(ctx, stubDriver{typ: "postgres", streamNames: tc.streamNames, streamNamesErr: tc.streamNamesErr, schemaErr: tc.schemaErr})
 			streams, err := driver.Discover(ctx, 0, tc.skipSchema)
 
 			if tc.expectedErr {
@@ -436,7 +451,22 @@ func TestDiscover(t *testing.T) {
 type stubDriver struct {
 	typ            string
 	cdcSupported   bool
+	streamNames    []types.StreamID
 	streamNamesErr error
+	schemaErr      error
+	maxConnections int
+	// chunks answers GetOrSplitChunks; nil splits every table into no chunks
+	chunks func() (*types.Set[types.Chunk], error)
+	// chunkRows are the rows ChunkIterator reads from a chunk, then the error it ends with
+	chunkRows func(chunk types.Chunk) ([]map[string]any, error)
+	maxCursor func() (any, any, error)
+	// incrementalRows are the rows StreamIncrementalChanges reads past the state cursor
+	incrementalRows func() ([]map[string]any, error)
+	// changeStreamMode is "sequential", "parallel" or "concurrent"
+	changeStreamMode string
+	preCDCErr        error
+	streamChanges    func(ctx context.Context, identifier int, metadataStates map[string]any, processFn CDCMsgFn) (any, error)
+	postCDC          func(ctx context.Context, identifier int) error
 }
 
 func (s stubDriver) GetConfigRef() Config { return nil }
@@ -446,36 +476,71 @@ func (s stubDriver) Setup(context.Context) error {
 	return nil
 }
 func (s stubDriver) SetupState(*types.State) {}
-func (s stubDriver) MaxConnections() int     { return 0 }
+func (s stubDriver) MaxConnections() int     { return s.maxConnections }
 func (s stubDriver) MaxRetries() int         { return 0 }
 func (s stubDriver) GetStreamNames(context.Context) ([]types.StreamID, error) {
-	return nil, s.streamNamesErr
+	return s.streamNames, s.streamNamesErr
 }
 func (s stubDriver) ProduceSchema(context.Context, types.StreamID) (*types.Stream, error) {
+	if s.schemaErr != nil {
+		return nil, s.schemaErr
+	}
 	return &types.Stream{}, nil
 }
 func (s stubDriver) GetOrSplitChunks(context.Context, *destination.WriterPool, types.StreamInterface) (*types.Set[types.Chunk], error) {
-	return types.NewSet[types.Chunk](), nil
+	if s.chunks == nil {
+		return types.NewSet[types.Chunk](), nil
+	}
+	return s.chunks()
 }
-func (s stubDriver) ChunkIterator(context.Context, types.StreamInterface, types.Chunk, BackfillMsgFn) error {
-	return nil
+func (s stubDriver) ChunkIterator(ctx context.Context, _ types.StreamInterface, chunk types.Chunk, processFn BackfillMsgFn) error {
+	if s.chunkRows == nil {
+		return nil
+	}
+	rows, readErr := s.chunkRows(chunk)
+	return pushStubRows(ctx, rows, readErr, processFn)
 }
 func (s stubDriver) FetchMaxCursorValues(context.Context, types.StreamInterface) (any, any, error) {
-	return nil, nil, nil
+	if s.maxCursor == nil {
+		return nil, nil, nil
+	}
+	return s.maxCursor()
 }
-func (s stubDriver) StreamIncrementalChanges(context.Context, types.StreamInterface, BackfillMsgFn) error {
-	return nil
+func (s stubDriver) StreamIncrementalChanges(ctx context.Context, _ types.StreamInterface, processFn BackfillMsgFn) error {
+	if s.incrementalRows == nil {
+		return nil
+	}
+	rows, readErr := s.incrementalRows()
+	return pushStubRows(ctx, rows, readErr, processFn)
 }
 func (s stubDriver) CDCSupported() bool { return s.cdcSupported }
 func (s stubDriver) ChangeStreamConfig() (bool, bool, bool) {
-	return false, false, false
+	return s.changeStreamMode == "sequential", s.changeStreamMode == "parallel", s.changeStreamMode == "concurrent"
 }
-func (s stubDriver) PreCDC(context.Context, []types.StreamInterface) error { return nil }
-func (s stubDriver) StreamChanges(context.Context, int, map[string]any, CDCMsgFn) (any, error) {
+func (s stubDriver) PreCDC(context.Context, []types.StreamInterface) error { return s.preCDCErr }
+func (s stubDriver) StreamChanges(ctx context.Context, identifier int, metadataStates map[string]any, processFn CDCMsgFn) (any, error) {
+	if s.streamChanges != nil {
+		return s.streamChanges(ctx, identifier, metadataStates, processFn)
+	}
 	// the real drivers return a metadata state here; a stub that streams nothing has none
 	return nil, nil //nolint:nilnil // no metadata state to report
 }
-func (s stubDriver) PostCDC(context.Context, int) error { return nil }
+func (s stubDriver) PostCDC(ctx context.Context, identifier int) error {
+	if s.postCDC == nil {
+		return nil
+	}
+	return s.postCDC(ctx, identifier)
+}
+
+// pushStubRows hands rows to processFn as a source reader would, then ends with readErr.
+func pushStubRows(ctx context.Context, rows []map[string]any, readErr error, processFn BackfillMsgFn) error {
+	for _, row := range rows {
+		if err := processFn(ctx, row, 0); err != nil {
+			return err
+		}
+	}
+	return readErr
+}
 
 // discoverStreams are the streams stubSampler lists, all in one namespace.
 var discoverStreams = []types.StreamID{{Namespace: "db", Name: "a"}, {Namespace: "db", Name: "b"}, {Namespace: "db", Name: "c"}}
@@ -1120,4 +1185,180 @@ func TestStreamChangesAcksOnlyWhenAllWritersCommit(t *testing.T) {
 			assert.ErrorIs(t, err, context.Canceled, "PostCDC saw the canceled context")
 		})
 	}
+}
+
+// syncTestDestination is the fake destination the Backfill, Incremental and RunChangeStream tests
+// write through. Like a table under 2PC, a commit lands its rows and olake_2pc metadata together.
+const syncTestDestination types.DestinationType = "abstract-sync-test"
+
+// syncTestTables are the fake destination's tables, keyed by stream ID.
+type syncTestTables struct {
+	// failWrite and failCommit fail the writes or the commit of every thread whose ID contains them
+	failWrite  string
+	failCommit string
+	// sourcePosition is read at every commit: the source position state held when the commit landed
+	sourcePosition func() any
+
+	mu        sync.Mutex
+	rows      map[string][]types.RawRecord
+	metadata  map[string]*types.MetadataState
+	positions []any
+	// committedStates are the metadata states committed per stream, in commit order
+	committedStates map[string][]any
+}
+
+func newSyncTestTables() *syncTestTables {
+	return &syncTestTables{
+		rows:            map[string][]types.RawRecord{},
+		metadata:        map[string]*types.MetadataState{},
+		committedStates: map[string][]any{},
+	}
+}
+
+// metadataOf returns a copy of the olake_2pc metadata a stream's table holds, nil before any commit.
+func (t *syncTestTables) metadataOf(streamID string) *types.MetadataState {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	meta, found := t.metadata[streamID]
+	if !found {
+		return nil
+	}
+	clone := *meta
+	clone.FullRefreshCommittedIDs = slices.Clone(meta.FullRefreshCommittedIDs)
+	return &clone
+}
+
+// rowsOf returns a stream's committed rows as "<id>/<_op_type>", in commit order.
+func (t *syncTestTables) rowsOf(streamID string) []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var rows []string
+	for _, row := range t.rows[streamID] {
+		rows = append(rows, fmt.Sprintf("%v/%v", row.Data["id"], row.OlakeColumns[constants.OpType]))
+	}
+	return rows
+}
+
+// hasCommittedState reports whether a commit of the stream's table carried that metadata state.
+func (t *syncTestTables) hasCommittedState(streamID string, state any) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Contains(t.committedStates[streamID], state)
+}
+
+func (t *syncTestTables) commit(w *syncTestWriter, finalMetadataState any) error {
+	if t.failCommit != "" && strings.Contains(w.opts.ThreadID, t.failCommit) {
+		return errors.New("commit failed")
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.sourcePosition != nil {
+		t.positions = append(t.positions, t.sourcePosition())
+	}
+	meta, found := t.metadata[w.streamID]
+	if !found {
+		meta = &types.MetadataState{}
+		t.metadata[w.streamID] = meta
+	}
+	if w.opts.Backfill {
+		meta.FullRefreshCommittedIDs = append(meta.FullRefreshCommittedIDs, w.opts.ThreadID)
+	} else if final, ok := finalMetadataState.(*types.MetadataState); ok && final != nil {
+		meta.ID, meta.State, meta.DedupInserts = final.ID, final.State, final.DedupInserts
+		t.committedStates[w.streamID] = append(t.committedStates[w.streamID], final.State)
+	}
+	t.rows[w.streamID] = append(t.rows[w.streamID], w.pending...)
+	return nil
+}
+
+// syncTestWriter is one writer thread of the fake destination: its rows stay pending until a Close
+// with a live context commits them, and a Close with a canceled context drops them.
+type syncTestWriter struct {
+	destination.Writer // the calls a sync never makes
+	tables             *syncTestTables
+	streamID           string
+	opts               *destination.Options
+	pending            []types.RawRecord
+}
+
+func (w *syncTestWriter) Check(context.Context) error { return nil }
+func (w *syncTestWriter) Setup(_ context.Context, stream types.StreamInterface, _ any, opts *destination.Options) (any, *types.MetadataState, error) {
+	w.streamID, w.opts = stream.ID(), opts
+	return nil, w.tables.metadataOf(w.streamID), nil
+}
+func (w *syncTestWriter) FlattenAndCleanData(_ context.Context, records []types.RawRecord) (bool, []types.RawRecord, any, error) {
+	return false, records, nil, nil
+}
+func (w *syncTestWriter) Write(_ context.Context, records []types.RawRecord) error {
+	if w.tables.failWrite != "" && strings.Contains(w.opts.ThreadID, w.tables.failWrite) {
+		return errors.New("write failed")
+	}
+	w.pending = append(w.pending, records...)
+	return nil
+}
+func (w *syncTestWriter) Close(ctx context.Context, finalMetadataState any) error {
+	select {
+	case <-ctx.Done():
+		return nil
+	default:
+		return w.tables.commit(w, finalMetadataState)
+	}
+}
+
+// newSyncTestPool registers the fake destination for the test and returns a pool over streams.
+func newSyncTestPool(t *testing.T, tables *syncTestTables, streams ...types.StreamInterface) *destination.WriterPool {
+	t.Helper()
+	destination.RegisteredWriters[syncTestDestination] = func(any) (destination.Writer, func(context.Context), error) {
+		return &syncTestWriter{tables: tables}, nil, nil
+	}
+	t.Cleanup(func() { delete(destination.RegisteredWriters, syncTestDestination) })
+	pool, err := destination.NewWriterPool(t.Context(), &types.WriterConfig{Type: syncTestDestination}, streams, 1000)
+	require.NoError(t, err)
+	return pool
+}
+
+// newSyncTestState writes the state file a sync resumes from ("" for a first run) to a temp path,
+// where state saves land too, and parses it as the sync does.
+func newSyncTestState(t *testing.T, stateJSON string) *types.State {
+	t.Helper()
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	viper.Set(constants.StatePath, statePath)
+	t.Cleanup(func() { viper.Set(constants.StatePath, "") })
+	state := &types.State{Type: types.StreamType}
+	if stateJSON != "" {
+		require.NoError(t, os.WriteFile(statePath, []byte(stateJSON), 0o600))
+		require.NoError(t, json.Unmarshal([]byte(stateJSON), state))
+	}
+	state.RWMutex = &sync.RWMutex{}
+	return state
+}
+
+// savedStreamState returns the state file's entries for the first stream, the way a resumed sync
+// reads them; nil when no state was saved.
+func savedStreamState(t *testing.T) map[string]json.RawMessage {
+	t.Helper()
+	raw, err := os.ReadFile(viper.GetString(constants.StatePath))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	require.NoError(t, err)
+	var saved struct {
+		Streams []struct {
+			State map[string]json.RawMessage `json:"state"`
+		} `json:"streams"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &saved))
+	if len(saved.Streams) == 0 {
+		return nil
+	}
+	return saved.Streams[0].State
+}
+
+// syncTestStream is db.<name> keyed by id, with an integer cursor column for incremental reads.
+func syncTestStream(name string, mode types.SyncMode) *types.ConfiguredStream {
+	stream := types.NewStream(name, "db", nil).WithPrimaryKey("id").WithSyncMode(mode)
+	stream.UpsertField("id", types.Int64, false, false)
+	stream.UpsertField("cursor", types.Int64, false, false)
+	stream.SyncMode = mode
+	stream.CursorField = "cursor"
+	return stream.Wrap(0)
 }

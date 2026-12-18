@@ -5,8 +5,8 @@ GOPATH = $(shell go env GOPATH)
 GO_VERSION = $(shell awk '/^go / {print "go"$$2; exit}' go.mod)
 # A driver is any drivers/ subdir with its own go.mod (excludes util folders like abstract).
 DRIVERS = $(notdir $(patsubst %/go.mod,%,$(wildcard drivers/*/go.mod)))
-ROOT_MODULES := $(shell go list -m -f '{{.Dir}}')
-TEST_MODULES := $(notdir $(shell cd tests && go list -m -f '{{.Dir}}'))
+ROOT_MODULES = $(shell go list -m -f '{{.Dir}}')
+TEST_MODULES = $(notdir $(shell cd tests && go list -m -f '{{.Dir}}'))
 
 # Platform resolution from drivers/platforms.conf; PLATFORMS=... overrides it.
 # parse_platforms_conf: driver $(1)'s entry; falls back to the '*' default when $(2) is non-empty.
@@ -50,8 +50,9 @@ gomod:
 	cd tests && go work sync
 	find . -name go.mod -execdir go mod tidy \;
 
+# Pinned so a new golangci-lint release can't fail lint on unchanged code.
 golangci.install:
-	go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest
+	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
 
 # Shared dependency check used by both lint targets.
 define check_go_mod_tidy
@@ -196,6 +197,7 @@ wait_ready = echo "Waiting for $(1) (up to $(or $(WAIT_RETRIES.$(1)),$(WAIT_RETR
 # are expanded, so list traits set here take effect.
 HELP_TARGETS :=
 -include drivers/*/driver.mk
+-include utils/testutils/testutils.mk
 
 # --- driver lists -------------------------------------------------------------
 # A driver is any drivers/ subdir with its own go.mod
@@ -379,12 +381,12 @@ $(foreach d,$(DRIVERS),$(eval $(call TEST_BUILD_template,$(d))))
 test.build.all: $(addprefix test.build.,$(DRIVERS))
 
 # The whole CI surface for one driver -- Discover, Sync, 2PC and (kafka) Rebalance in one `go test`.
-# Performance is excluded: it needs external infra and has its own workflow.
+# Performance and Memory are excluded: Performance needs external infra and has its own workflow
 define DRIVER_TEST_template
 .PHONY: test.integration.$(1)
 test.integration.$(1): prepare.$(1)
 	@$$(call driver_test_setup,$(1))
-	$$(GO_ENV.$(1)) cd tests && go test -v ./$(1)/... -timeout 0 -count=1 -skip 'Performance|Compatibility'
+	$$(GO_ENV.$(1)) cd tests && go test -v ./$(1)/... -timeout 0 -count=1 -skip 'Performance|Memory|Compatibility'
 endef
 $(foreach d,$(DRIVERS),$(eval $(call DRIVER_TEST_template,$(d))))
 
@@ -397,6 +399,7 @@ endef
 $(foreach d,$(DRIVERS),$(eval $(call DRIVER_SUITE_template,$(d),discover,Discover)))
 $(foreach d,$(DRIVERS),$(eval $(call DRIVER_SUITE_template,$(d),sync,Sync)))
 $(foreach d,$(CDC_DRIVERS),$(eval $(call DRIVER_SUITE_template,$(d),2pc,2PC)))
+$(foreach d,$(DRIVERS),$(eval $(call DRIVER_SUITE_template,$(d),memory,Memory)))
 
 # Benchmarks. Deliberately no stack prerequisites: these run against the remote instances named
 # in the driver's testdata/source.json (CI reaches them over a VPN), never the local compose
@@ -472,6 +475,11 @@ help:
 	@printf "  %-44s %s\n" "olake.all.<verb>" "same verbs, sources + destination together"
 	@printf "  %-44s %s\n" "olake.all.up | olake.all.wait" "boot everything, then block on every probe (make -j)"
 	@echo ""
+	@echo "Unit-test containers (tests only connect; a test that finds one down names its target):"
+	@printf "  %-44s %s\n" "testutils.all.start" "start every container the unit tests use: $(TESTUTILS_SERVICES) + $(TESTUTILS_DRIVERS) stacks"
+	@$(foreach s,$(TESTUTILS_SERVICES),printf "  %-44s %s\n" "testutils.$(s).start" "start + wait for the unit tests' $(s)";)
+	@printf "  %-44s %s\n" "testutils.all.stop" "stop the unit-test containers (the driver stacks stay up)"
+	@echo ""
 	@echo "Dev builds:"
 	@$(foreach d,$(DRIVERS),printf "  %-44s %s\n" "dev.$(d).build" "host binary at drivers/$(d)/olake";)
 	@printf "  %-44s %s\n" "prepare.<driver> | prepare.all" "provision host build deps (db2: IBM clidriver; else no-op)"
@@ -486,6 +494,7 @@ help:
 	@$(foreach d,$(DRIVERS),printf "  %-44s %s\n" "test.sync.$(d)" "sync suite for $(d) (full load, CDC, incremental)";)
 	@$(foreach d,$(CDC_DRIVERS),printf "  %-44s %s\n" "test.2pc.$(d)" "2PC recovery suite for $(d)";)
 	@$(foreach d,$(DRIVERS),printf "  %-44s %s\n" "test.performance.$(d)" "benchmark suite for $(d) (remote instances, no local stack)";)
+	@$(foreach d,$(DRIVERS),printf "  %-44s %s\n" "test.memory.$(d)" "$(d) memory cases as miniature syncs, one at a time, under fixed memory limits";)
 	@$(foreach d,$(DRIVERS),printf "  %-44s %s\n" "test.compatibility.$(d)" "backward-compatibility suite for $(d)";)
 	@printf "  %-44s %s\n" "test.discover | test.sync | test.2pc | test.unit" "aggregate runs (all drivers at once)"
 	@printf "  %-44s %s\n" "test.compatibility" "backward-compatibility for every driver (add -j to run them at once)"

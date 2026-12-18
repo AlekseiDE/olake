@@ -1,14 +1,8 @@
 name: Detect affected drivers
 description: >
   Resolves which drivers a change touches. The driver list comes from the Makefile, so adding a
-  driver never needs an edit here. Requires the repo to be checked out already (it runs `make`),
-  and `pull-requests: read` on the calling job to list a PR's files.
-
-inputs:
-  token:
-    description: Token used to list the pull request's changed files.
-    required: false
-    default: ${{ github.token }}
+  driver never needs an edit here. Requires the repo checked out with full history (it runs `make`
+  and diffs the change) and yq, which GitHub's Ubuntu runners ship.
 
 outputs:
   drivers:
@@ -18,11 +12,12 @@ outputs:
 runs:
   using: composite
   steps:
-    # Selection rules live in the script; PR_NUMBER has no default env var, so it rides in here.
+    # A PR and its merge queue entry pass the same three values, so both select through one path.
     - name: Resolve affected drivers
       id: resolve
       shell: bash
       env:
-        GH_TOKEN: ${{ inputs.token }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
       run: ${{ github.action_path }}/detect-drivers.sh

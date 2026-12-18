@@ -40,10 +40,25 @@ services:
       timeout: 10s                                   
       retries: 10                                     
     networks:
-      - mongo-cluster                                
+      - mongo-cluster
+
+  # A sharded cluster (config server, two shards, mongos) in one container, for the driver's sharded
+  # unit tests. Only mongos is published.
+  sharded_mongo:
+    container_name: sharded_mongo
+    image: mongo:9.0
+    ports:
+      - "27030:27030"
+    volumes:
+      - mongo-sharded-vol:/data
+      - ./mongodb-sharded-init.sh:/mongodb-sharded-init.sh:ro
+    command: ["bash", "/mongodb-sharded-init.sh"]
+    networks:
+      - mongo-cluster
 
 networks:
   mongo-cluster:
 
 volumes:
   mongo-keyfile-vol:
+  mongo-sharded-vol:

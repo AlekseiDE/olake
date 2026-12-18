@@ -3,11 +3,13 @@ package driver
 import (
 	"context"
 	"errors"
+	"maps"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/datazip-inc/olake/drivers/mysql/internal/binlog"
 	"github.com/datazip-inc/olake/pkg/jdbc"
+	"github.com/datazip-inc/olake/utils/testutils/testhandler"
 	"github.com/go-sql-driver/mysql"
 	"github.com/jmoiron/sqlx"
 	"github.com/stretchr/testify/assert"
@@ -355,6 +357,87 @@ func TestMySQLCheckBinlogRetention(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantCurrent, current)
 			assert.Equal(t, tc.wantOK, ok)
+		})
+	}
+}
+
+func TestMySQLPrerequisites(t *testing.T) {
+	binlogSettings := map[string]string{
+		"log_bin":             "ON, passed",
+		"binlog_format":       "ROW, passed",
+		"binlog_row_image":    "FULL, passed",
+		"binlog_row_metadata": "FULL, passed",
+		"binlog_retention":    "30 days, passed",
+	}
+	testCases := []struct {
+		name string
+		// standard selects no cdc, which needs no checks
+		standard bool
+		// reader connects as a user who may only read the test's database, in place of root
+		reader bool
+		// replication also gives the reader the rights cdc asks for
+		replication bool
+		// wantAccess is what the binlog_access check found; every other check reads the same server settings
+		wantAccess string
+		wantErr    string
+	}{
+		{
+			name:     "standard replication records no checks",
+			standard: true,
+		},
+		{
+			name:       "root passes every check",
+			wantAccess: "granted, passed",
+		},
+		{
+			// without SELECT on the mysql schema the RDS retention setting reads as denied, not as absent
+			name:        "a replication user passes every check without reading the mysql schema",
+			reader:      true,
+			replication: true,
+			wantAccess:  "granted, passed",
+		},
+		{
+			name:       "a user without replication rights cannot read the binlog position",
+			reader:     true,
+			wantAccess: "cannot read binlog position: failed to get master status: Error 1227 (42000): Access denied; you need (at least one of) the SUPER, REPLICATION CLIENT privilege(s) for this operation",
+			wantErr:    "required CDC prerequisites not met: binlog_access",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			config := testConfig(testhandler.New(t))
+			if !tc.standard {
+				config.UpdateMethod = map[string]any{"initial_wait_time": 120}
+			}
+			if tc.reader {
+				grants := []string{"SELECT ON `" + config.Database + "`.*"}
+				if tc.replication {
+					grants = append(grants, "REPLICATION CLIENT, REPLICATION SLAVE ON *.*")
+				}
+				useUser(t, config, grants...)
+			}
+			m := &MySQL{config: config}
+			err := m.Setup(t.Context())
+			t.Cleanup(func() { _ = m.Close() })
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			want := map[string]string{}
+			if !tc.standard {
+				want = maps.Clone(binlogSettings)
+				want["binlog_access"] = tc.wantAccess
+			}
+			got := map[string]string{}
+			for _, check := range m.Prerequisites() {
+				got[check.Name] = check.CurrentValue
+				if check.Passed {
+					got[check.Name] += ", passed"
+				}
+			}
+			require.Equal(t, want, got)
 		})
 	}
 }

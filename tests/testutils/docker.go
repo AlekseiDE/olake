@@ -164,7 +164,12 @@ func DockerRunArgs(cfg *TestConfig, extraFlags []string, olakeArgs []string) []s
 		"-v", fmt.Sprintf("%s:%s", cfg.TestWorkingDir, containerTestDataDir),
 		"-e", "TELEMETRY_DISABLED=true",
 		"-e", "OLAKE_TIMING=1",
+		// a failing sync waits 1 s before its first retry, not the default 60 s (constants.RetryWaitTestEnv)
+		"-e", "OLAKE_TEST_RETRY_WAIT_SECONDS=1",
 		"-e", fmt.Sprintf("OLAKE_INDEX_DB_DIR=%s", containerTableIndexDir),
+	}
+	for _, env := range cfg.ContainerEnv {
+		args = append(args, "-e", env)
 	}
 
 	if u, err := user.Current(); err == nil {
@@ -244,6 +249,14 @@ func SyncArgs(cfg *TestConfig, useState bool, destinationFile string, flags ...s
 	}
 
 	return append(args, flags...)
+}
+
+// ClearArgs builds the `olake clear-destination ...` argument vector run against the driver image: it drops the streams
+// selected in cfg's working catalog from destinationFile's destination and clears them from state.json, which it
+// rewrites. It reads no source config, so it never connects to the source.
+func ClearArgs(cfg *TestConfig, destinationFile string) []string {
+	args := append([]string{"clear-destination"}, cfg.CatalogArgs()...)
+	return append(args, "--destination", ContainerPath(destinationFile), "--state", ContainerPath("state.json"))
 }
 
 // DiscoverArgs builds the `olake discover ...` argument vector run against the driver image.

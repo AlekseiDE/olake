@@ -22,7 +22,7 @@ PROBE.db2 = docker logs db2-test 2>&1 | grep -q "Setup has completed" && docker 
 # of the runtime image): there the clidriver is installed into the overlay
 # rather than onto the build host, and the binary is linked against the final
 # location it will have in the image, /opt/clidriver.
-CLIDRIVER_URL := https://public.dhe.ibm.com/ibmdl/export/pub/software/data/db2/drivers/odbc_cli
+CLIDRIVER_URL := https://github.com/datazip-inc/go_ibm_db/releases/download/clidriver-v12.1.4
 ifeq ($(OVERLAY_DIR),)
 CLIDRIVER_DIR = $(firstword $(wildcard /opt/clidriver $(HOME)/clidriver $(CURDIR)/clidriver) $(HOME)/clidriver)
 CLIDRIVER_RUNTIME_DIR = $(CLIDRIVER_DIR)

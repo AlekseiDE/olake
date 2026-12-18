@@ -32,24 +32,26 @@ func NewMinIOClient() (*minio.Client, error) {
 	return client, nil
 }
 
-// ListParquetObjects lists the .parquet objects lying directly in a table's folder in MinIO.
+// ListParquetObjects lists a table's .parquet data files in MinIO: the ones in the table folder and the ones in its
+// partition folders. What is staged under _olake_2pc is not a data file and is left out.
 func ListParquetObjects(ctx context.Context, client *minio.Client, parquetDB, tableName string) ([]minio.ObjectInfo, error) {
+	prefix := parquetTablePath(parquetDB, tableName)
 	objects := []minio.ObjectInfo{}
 	for object := range client.ListObjects(ctx, ParquetTestBucket, minio.ListObjectsOptions{
-		Prefix:    parquetTablePath(parquetDB, tableName),
-		Recursive: false,
+		Prefix:    prefix,
+		Recursive: true,
 	}) {
 		if object.Err != nil {
 			return nil, fmt.Errorf("error listing objects: %s", object.Err)
 		}
-		if strings.HasSuffix(object.Key, ".parquet") {
+		if strings.HasSuffix(object.Key, ".parquet") && !strings.HasPrefix(strings.TrimPrefix(object.Key, prefix), parquetStagingPrefix) {
 			objects = append(objects, object)
 		}
 	}
 	return objects, nil
 }
 
-// ParquetColumnKinds reads the footer of every parquet file directly in a table's folder and
+// ParquetColumnKinds reads the footer of every parquet data file of a table, partition folders included, and
 // returns, per file, each column's physical type: BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY(16), INT64
 // and so on. Spark reports every byte column as binary, so a fixed width can only be asserted
 // here.
@@ -98,12 +100,30 @@ const (
 	parquetStagingPrefix = "_olake_2pc/"
 )
 
-// CreateParquetView stands a temp view over a table's parquet files, dropped when the test ends. The
-// error is returned as is: PATH_NOT_FOUND means no files were written, which some callers expect.
+// CreateParquetView stands a temp view over a table's parquet data files, dropped when the test ends. The files are
+// read from the table folder and from every partition folder under it: a partitioned table keeps none in the table
+// folder itself. Spark skips _olake_2pc, as it does any folder whose name starts with "_".
+//
+// The error is returned as is. A table with no data files returns a PATH_NOT_FOUND error, which some callers
+// expect: that is a sync that wrote no rows.
 func CreateParquetView(ctx context.Context, t *testing.T, spark sql.SparkSession, view, parquetDB, tableName string) error {
 	t.Helper()
-	path := fmt.Sprintf("s3a://%s/%s*.parquet", ParquetTestBucket, parquetTablePath(parquetDB, tableName))
-	if _, err := spark.Sql(ctx, fmt.Sprintf("CREATE OR REPLACE TEMP VIEW %s AS SELECT * FROM parquet.`%s`", view, path)); err != nil {
+	client, err := NewMinIOClient()
+	if err != nil {
+		return err
+	}
+	objects, err := ListParquetObjects(ctx, client, parquetDB, tableName)
+	if err != nil {
+		return err
+	}
+	path := fmt.Sprintf("s3a://%s/%s", ParquetTestBucket, parquetTablePath(parquetDB, tableName))
+	if len(objects) == 0 {
+		return fmt.Errorf("[PATH_NOT_FOUND] no parquet data files under %s", path)
+	}
+	// recursiveFileLookup reads the partition folders as plain folders: the writer does not name them column=value.
+	// Spark 3 refuses pre-1900 timestamps from non-Spark writers; OLake writes Gregorian values, so read them as stored.
+	query := fmt.Sprintf("CREATE OR REPLACE TEMP VIEW %s USING parquet OPTIONS (path '%s', recursiveFileLookup 'true', pathGlobFilter '*.parquet', datetimeRebaseMode 'CORRECTED')", view, path)
+	if _, err := spark.Sql(ctx, query); err != nil {
 		return err
 	}
 	// t.Context() is canceled before cleanups run, so the drop needs a context that outlives it.
@@ -112,12 +132,13 @@ func CreateParquetView(ctx context.Context, t *testing.T, spark sql.SparkSession
 	return nil
 }
 
-// DeleteParquetFiles deletes only .parquet files directly in the table folder in MinIO
+// DeleteParquetFiles deletes a table's .parquet data files in MinIO, partition folders included. It keeps
+// metadata.json and what is staged under _olake_2pc, so the next sync resumes from the table's state.
 func DeleteParquetFiles(t *testing.T, parquetDB, tableName string) error {
 	t.Helper()
 	parquetPath := parquetTablePath(parquetDB, tableName)
 
-	t.Logf("Cleaning up .parquet files in: s3a://%s/%s", ParquetTestBucket, parquetPath)
+	t.Logf("Cleaning up .parquet data files under: s3a://%s/%s", ParquetTestBucket, parquetPath)
 
 	minioClient, err := NewMinIOClient()
 	if err != nil {
@@ -173,6 +194,17 @@ func DeleteParquetTable(t *testing.T, parquetDB, tableName string) error {
 	return nil
 }
 
+// DeleteParquetTables runs DeleteParquetTable on each named table and stops at the first error.
+func DeleteParquetTables(t *testing.T, parquetDB string, tableNames []string) error {
+	t.Helper()
+	for _, tableName := range tableNames {
+		if err := DeleteParquetTable(t, parquetDB, tableName); err != nil {
+			return fmt.Errorf("failed to reset parquet table %s: %w", tableName, err)
+		}
+	}
+	return nil
+}
+
 // ParquetTableObjects lists every object under a table's folder in MinIO, recursively: the data
 // files in the table folder and its partition folders, metadata.json and any _olake_2pc staging.
 // Keys are returned relative to the table folder.
@@ -200,6 +232,16 @@ func ReadParquetTableObject(ctx context.Context, client *minio.Client, parquetDB
 		return nil, fmt.Errorf("failed to read %s: %s", key, err)
 	}
 	return data, nil
+}
+
+// PutParquetTableObject writes one object into a table's folder, by its key relative to that folder: a suite that
+// fills the destination itself, without a sync, writes its data files with it.
+func PutParquetTableObject(ctx context.Context, client *minio.Client, parquetDB, tableName, key string, data []byte) error {
+	objectKey := parquetTablePath(parquetDB, tableName) + key
+	if _, err := client.PutObject(ctx, ParquetTestBucket, objectKey, bytes.NewReader(data), int64(len(data)), minio.PutObjectOptions{}); err != nil {
+		return fmt.Errorf("failed to write %s: %s", objectKey, err)
+	}
+	return nil
 }
 
 // parquetObject is one object of a parquet table's folder, by its key relative to that folder.

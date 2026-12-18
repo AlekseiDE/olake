@@ -47,6 +47,14 @@ func TestToArrowType(t *testing.T) {
 			want:        arrow.FixedWidthTypes.Timestamp_us,
 		},
 		{
+			icebergType: "timestamp",
+			want:        &arrow.TimestampType{Unit: arrow.Microsecond},
+		},
+		{
+			icebergType: "date",
+			want:        arrow.FixedWidthTypes.Date32,
+		},
+		{
 			icebergType: "binary",
 			want:        arrow.BinaryTypes.Binary,
 		},
@@ -131,6 +139,20 @@ func TestAppendValueToBuilder(t *testing.T) {
 			},
 			value: sample,
 			want:  arrow.Timestamp(sample.UnixMicro()),
+		},
+		{
+			name: "a timestamp without zone stores the wall clock as micros",
+			builder: func(mem memory.Allocator) array.Builder {
+				return array.NewTimestampBuilder(mem, &arrow.TimestampType{Unit: arrow.Microsecond})
+			},
+			value: typeutils.NewDateTime(sample.In(time.FixedZone("IST", 19800))),
+			want:  arrow.Timestamp(sample.Add(5*time.Hour + 30*time.Minute).UnixMicro()),
+		},
+		{
+			name:    "a date is its days from 1970",
+			builder: func(mem memory.Allocator) array.Builder { return array.NewDate32Builder(mem) },
+			value:   typeutils.NewDate(time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)),
+			want:    arrow.Date32(19724),
 		},
 		{
 			name: "bytes into a binary column",
@@ -254,7 +276,7 @@ func TestAppendValueToBuilder(t *testing.T) {
 		},
 		{
 			name:    "an unsupported builder is rejected",
-			builder: func(mem memory.Allocator) array.Builder { return array.NewDate32Builder(mem) },
+			builder: func(mem memory.Allocator) array.Builder { return array.NewDate64Builder(mem) },
 			value:   sample,
 			wantErr: true,
 		},
@@ -337,6 +359,24 @@ func TestArrowFieldsToParquet(t *testing.T) {
 			fieldID:    -1,
 		},
 		{
+			name:       "timestamp without zone is annotated as local micros",
+			field:      arrow.Field{Name: "t", Type: &arrow.TimestampType{Unit: arrow.Microsecond}, Nullable: true},
+			physical:   parquet.Types.Int64,
+			typeLength: -1,
+			logical:    schema.NewTimestampLogicalType(false, schema.TimeUnitMicros),
+			repetition: parquet.Repetitions.Optional,
+			fieldID:    -1,
+		},
+		{
+			name:       "date is annotated as a date",
+			field:      arrow.Field{Name: "d", Type: arrow.FixedWidthTypes.Date32, Nullable: true},
+			physical:   parquet.Types.Int32,
+			typeLength: -1,
+			logical:    schema.DateLogicalType{},
+			repetition: parquet.Repetitions.Optional,
+			fieldID:    -1,
+		},
+		{
 			name:       "a column that is not nullable is required",
 			field:      arrow.Field{Name: "b", Type: arrow.BinaryTypes.Binary},
 			physical:   parquet.Types.ByteArray,
@@ -383,7 +423,7 @@ func TestArrowFieldsToParquet(t *testing.T) {
 		},
 		{
 			name:       "an arrow type with no mapping falls back to text",
-			field:      arrow.Field{Name: "d", Type: arrow.FixedWidthTypes.Date32, Nullable: true},
+			field:      arrow.Field{Name: "d", Type: arrow.FixedWidthTypes.Date64, Nullable: true},
 			physical:   parquet.Types.ByteArray,
 			typeLength: -1,
 			logical:    schema.StringLogicalType{},
@@ -471,6 +511,8 @@ func firstValue(t *testing.T, arr arrow.Array) any {
 	case *array.Float64:
 		return typed.Value(0)
 	case *array.Timestamp:
+		return typed.Value(0)
+	case *array.Date32:
 		return typed.Value(0)
 	case *array.Binary:
 		return typed.Value(0)

@@ -4,7 +4,7 @@ package compatibility
 //
 // Upgrading the OLake binary must not change the records or the column types an existing pipeline produces.
 // The state file's `version` pins that, so a candidate binary reading a state file an older binary wrote must keep the older
-// binary's semantics.
+// binary's semantics.th.NewConfig
 //
 // Rather than encode per-version expectations -- which rot, and which nobody remembers to add when
 // the latest state version is bumped -- this suite runs the same scenario twice, concurrently:
@@ -23,7 +23,9 @@ package compatibility
 
 import (
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,7 +42,20 @@ const (
 	compatibilityBaselineEnvVar = "OLAKE_COMPATIBILITY_TEST_BASELINE"
 )
 
+// sideTableKeys are the keys of the tables a side drives, in key order. NewConfig lists at least one.
+func sideTableKeys(cfg *testutils.TestConfig) []string {
+	keys := slices.Sorted(maps.Keys(cfg.Tables))
+	if len(keys) == 0 {
+		panic(fmt.Sprintf("a compatibility side drives at least one table, the %s config lists none", cfg.Driver))
+	}
+	return keys
+}
+
 type TestHandler struct {
+	// NewConfig builds one side's config, with cfg.Tables listing the tables the side drives and their
+	// stream settings. It runs once per side, so each side has its own config and its own tables. Of
+	// those settings the suite reads only the partition regex, the cursor and the primary key: no
+	// filter and no column selection, since either would narrow both sides equally.
 	NewConfig         func(t *testing.T, DriverVersion string) *testutils.TestConfig
 	DestinationSchema map[string]string
 	ColumnTypes       map[string][]string

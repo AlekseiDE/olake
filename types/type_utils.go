@@ -30,6 +30,10 @@ func plainNode(construct func() parquet.Node) pqNodeConstructor {
 
 func timestampNode(...any) parquet.Node { return parquet.Timestamp(parquet.Microsecond) }
 
+func dateTimeNode(...any) parquet.Node {
+	return parquet.TimestampAdjusted(parquet.Microsecond, false)
+}
+
 // typeFamily is used for parameterised DataType
 type typeFamily struct {
 	pattern DataType

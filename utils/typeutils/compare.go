@@ -59,13 +59,11 @@ func Compare(a, b any) int {
 		}
 		return 0
 	case time.Time:
-		bTime := b.(time.Time)
-		if aVal.Before(bTime) {
-			return -1
-		} else if aVal.After(bTime) {
-			return 1
-		}
-		return 0
+		return compareTime(aVal, b)
+	case Date:
+		return compareTime(aVal.Time, b)
+	case DateTime:
+		return compareTime(aVal.Time, b)
 	case bool:
 		bBool := b.(bool)
 		// false < true
@@ -112,6 +110,23 @@ func Compare(a, b any) int {
 		// For any other types, convert to string for comparison
 		return strings.Compare(fmt.Sprintf("%v", a), fmt.Sprintf("%v", b))
 	}
+}
+
+// compareTime compares a with b, where b is a time.Time, a Date or a DateTime: a wall-clock value
+// meets an instant as the wall clock read as UTC. Any other b compares by its string form.
+func compareTime(a time.Time, b any) int {
+	var bTime time.Time
+	switch bVal := b.(type) {
+	case time.Time:
+		bTime = bVal
+	case Date:
+		bTime = bVal.Time
+	case DateTime:
+		bTime = bVal.Time
+	default:
+		return strings.Compare(fmt.Sprintf("%v", a), fmt.Sprintf("%v", b))
+	}
+	return a.Compare(bTime)
 }
 
 // isNumber reports whether v is a Go integer or float value.

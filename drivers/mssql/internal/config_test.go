@@ -35,6 +35,18 @@ func TestConfig_Validate(t *testing.T) {
 			expectErr: false,
 		},
 		{
+			name: "an ssl config without a mode fails",
+			config: &Config{
+				Host:             "mssql-host",
+				Port:             1433,
+				Database:         "testdb",
+				Username:         "sa",
+				Password:         "Password!123",
+				SSLConfiguration: &utils.SSLConfig{},
+			},
+			expectErr: true,
+		},
+		{
 			// Accepts a valid config with SSH key authentication.
 			name: "valid config with SSH key auth",
 			config: &Config{

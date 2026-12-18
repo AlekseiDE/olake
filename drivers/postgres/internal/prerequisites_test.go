@@ -7,8 +7,11 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/datazip-inc/olake/drivers/postgres/internal/postgrestest"
 	"github.com/datazip-inc/olake/drivers/postgres/internal/waljs"
 	"github.com/datazip-inc/olake/pkg/jdbc"
+	"github.com/datazip-inc/olake/types"
+	"github.com/datazip-inc/olake/utils/testutils/testhandler"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jmoiron/sqlx"
 	"github.com/stretchr/testify/assert"
@@ -345,6 +348,55 @@ func TestPostgresCheckPublication(t *testing.T) {
 			assert.Equal(t, tc.queryErr, err)
 			assert.Equal(t, tc.wantCurrent, current)
 			assert.Equal(t, tc.wantOK, ok)
+		})
+	}
+}
+
+func TestPostgresPrerequisites(t *testing.T) {
+	testCases := []struct {
+		name string
+		// cdc selects CDC on this test's own replication slot.
+		cdc bool
+		// wantWalLevel is the wal_level check Setup recorded, nil when it recorded none.
+		wantWalLevel *types.PrerequisiteResult
+	}{
+		{
+			name: "standard replication records no checks",
+		},
+		{
+			name: "cdc records that the server writes logical WAL",
+			cdc:  true,
+			wantWalLevel: &types.PrerequisiteResult{
+				Name:   "wal_level",
+				Passed: true,
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			config := testConfig(testhandler.New(t))
+			if tc.cdc {
+				// Named after the test's database, so cleanup drops the slot with it.
+				require.NoError(t, postgrestest.Exec(t.Context(), config.Database,
+					`CREATE TABLE users (id int PRIMARY KEY)`,
+					`CREATE PUBLICATION olake_publication FOR TABLE users`,
+					`SELECT pg_create_logical_replication_slot('`+config.Database+`', 'pgoutput')`))
+				config.UpdateMethod = map[string]any{"replication_slot": config.Database, "publication": "olake_publication"}
+			}
+			p := &Postgres{config: config}
+			require.NoError(t, p.Setup(t.Context()))
+			t.Cleanup(p.CloseConnection)
+
+			var gotWalLevel *types.PrerequisiteResult
+			for _, check := range p.Prerequisites() {
+				if check.Name == "wal_level" {
+					gotWalLevel = &types.PrerequisiteResult{Name: check.Name, Passed: check.Passed}
+				}
+			}
+			require.Equal(t, tc.wantWalLevel, gotWalLevel)
+			if tc.wantWalLevel == nil {
+				require.Empty(t, p.Prerequisites())
+			}
 		})
 	}
 }

@@ -2,9 +2,14 @@ package binlog
 
 import (
 	"context"
+	"errors"
 	"testing"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/datazip-inc/olake/constants"
+	"github.com/datazip-inc/olake/drivers/abstract"
+	"github.com/datazip-inc/olake/pkg/jdbc"
+	"github.com/datazip-inc/olake/types"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
 	"github.com/stretchr/testify/assert"
@@ -514,6 +519,196 @@ func TestDecodeCollatedValue(t *testing.T) {
 			got, gotType := decodeCollatedValue(tc.val, tc.collationID, tc.width, tc.columnType)
 			assert.Equal(t, tc.want, got)
 			assert.Equal(t, tc.wantType, gotType)
+		})
+	}
+}
+
+func TestChangeFilterFilterRowsEvent(t *testing.T) {
+	defer func(version int) { constants.LoadedStateVersion = version }(constants.LoadedStateVersion)
+	constants.LoadedStateVersion = constants.LatestStateVersion
+
+	// code VARCHAR(16) and note BLOB under FULL metadata, each with its own binlog collation.
+	collatedTable := func(code, note uint64) *replication.TableMapEvent {
+		return &replication.TableMapEvent{
+			Schema:        []byte("shop"),
+			Table:         []byte("orders"),
+			ColumnCount:   2,
+			ColumnType:    []byte{mysql.MYSQL_TYPE_VARCHAR, mysql.MYSQL_TYPE_BLOB},
+			ColumnMeta:    []uint16{16, 2},
+			ColumnName:    [][]byte{[]byte("code"), []byte("note")},
+			ColumnCharset: []uint64{code, note},
+		}
+	}
+	// name VARCHAR(32) under MINIMAL metadata, which omits column names.
+	namelessTable := func() *replication.TableMapEvent {
+		return &replication.TableMapEvent{
+			Schema:         []byte("shop"),
+			Table:          []byte("orders"),
+			ColumnCount:    1,
+			ColumnType:     []byte{mysql.MYSQL_TYPE_VARCHAR},
+			ColumnMeta:     []uint16{32},
+			DefaultCharset: []uint64{utf8mb4GeneralCI},
+		}
+	}
+
+	// varcharTable is two VARCHAR(16) columns a and b under FULL metadata, with the binlog collation of each.
+	varcharTable := func(a, b uint64) *replication.TableMapEvent {
+		return &replication.TableMapEvent{
+			Schema:        []byte("shop"),
+			Table:         []byte("orders"),
+			ColumnCount:   2,
+			ColumnType:    []byte{mysql.MYSQL_TYPE_VARCHAR, mysql.MYSQL_TYPE_VARCHAR},
+			ColumnMeta:    []uint16{16, 16},
+			ColumnName:    [][]byte{[]byte("a"), []byte("b")},
+			ColumnCharset: []uint64{a, b},
+		}
+	}
+	// typeNameConverter hands back the SQL type each value was converted as.
+	typeNameConverter := func(_ interface{}, columnType string) (interface{}, error) {
+		return columnType, nil
+	}
+	errUnconvertible := errors.New("value does not fit its column")
+
+	testCases := []struct {
+		name     string
+		tableMap *replication.TableMapEvent
+		row      []interface{}
+		// status answers the position read that anchors an information_schema load; nil when the binlog names the columns.
+		status *sqlmock.Rows
+		// eventType is the type in the event header; zero means a write.
+		eventType replication.EventType
+		// converter stands in for the driver's; nil means identityConverter.
+		converter func(value interface{}, columnType string) (interface{}, error)
+		want      []map[string]interface{}
+		// wantBytes, when set, is the on-disk size of the row the change carries.
+		wantBytes int64
+		wantErr   error
+	}{
+		{
+			name:      "an event that is not a row write, update or delete delivers nothing",
+			tableMap:  collatedTable(binaryCollationID, latin1SwedishCI),
+			row:       []interface{}{string([]byte{0x10, 0x20}), []byte{0xE9}},
+			eventType: replication.TABLE_MAP_EVENT,
+		},
+		{
+			name:      "a value the converter rejects fails the event",
+			tableMap:  collatedTable(binaryCollationID, latin1SwedishCI),
+			row:       []interface{}{string([]byte{0x10, 0x20}), []byte{0xE9}},
+			converter: func(interface{}, string) (interface{}, error) { return nil, errUnconvertible },
+			wantErr:   errUnconvertible,
+		},
+		{
+			name: "names each binlog column type for the converter and sizes the row by its values",
+			tableMap: &replication.TableMapEvent{
+				Schema:      []byte("shop"),
+				Table:       []byte("orders"),
+				ColumnCount: 8,
+				ColumnType: []byte{
+					mysql.MYSQL_TYPE_DECIMAL,
+					mysql.MYSQL_TYPE_NULL,
+					mysql.MYSQL_TYPE_ENUM,
+					mysql.MYSQL_TYPE_SET,
+					mysql.MYSQL_TYPE_TINY_BLOB,
+					mysql.MYSQL_TYPE_MEDIUM_BLOB,
+					mysql.MYSQL_TYPE_LONG_BLOB,
+					0xF0,
+				},
+				ColumnMeta:       make([]uint16, 8),
+				ColumnName:       [][]byte{[]byte("a"), []byte("b"), []byte("c"), []byte("d"), []byte("e"), []byte("f"), []byte("g"), []byte("h")},
+				SignednessBitmap: []byte{0x00},
+			},
+			row:       []interface{}{1.5, nil, int64(1), int64(2), []byte("t"), []byte("m"), []byte("l"), "x"},
+			converter: typeNameConverter,
+			want: []map[string]interface{}{{
+				"a": "DECIMAL",
+				"b": "NULL",
+				"c": "ENUM",
+				"d": "SET",
+				"e": "TINYBLOB",
+				"f": "MEDIUMBLOB",
+				"g": "LONGBLOB",
+				"h": "UNKNOWN_TYPE: 240",
+			}},
+			// none is fixed-width: 3 for the text of 1.5, nothing for the null, 1 for every other value
+			wantBytes: 9,
+		},
+		{
+			name:     "an empty value and a collation the parser does not know pass through as text",
+			tableMap: varcharTable(utf8mb4GeneralCI, 9999),
+			row:      []interface{}{[]byte{}, []byte("raw")},
+			want:     []map[string]interface{}{{"a": "", "b": "raw"}},
+		},
+		{
+			name:     "binlog collations pick binary bytes and charset decoding",
+			tableMap: collatedTable(binaryCollationID, latin1SwedishCI),
+			row:      []interface{}{string([]byte{0x10, 0x20}), []byte{0xE9}},
+			want:     []map[string]interface{}{{"code": []byte{0x10, 0x20}, "note": "é"}},
+		},
+		{
+			// The low 32 bits name binary and latin1, so a truncating cast would misread them.
+			name:     "collation ids past int32 are not binary and pass bytes through",
+			tableMap: collatedTable(1<<32|binaryCollationID, 1<<32|latin1SwedishCI),
+			row:      []interface{}{string([]byte{0x10, 0x20}), []byte{0xE9}},
+			want:     []map[string]interface{}{{"code": string([]byte{0x10, 0x20}), "note": string([]byte{0xE9})}},
+		},
+		{
+			name:     "omitted column names load from information_schema anchored at the binlog position",
+			tableMap: namelessTable(),
+			row:      []interface{}{"alice"},
+			status:   sqlmock.NewRows(binlogStatusColumns).AddRow("binlog.000003", 157, "", "", ""),
+			want:     []map[string]interface{}{{"name": "alice"}},
+		},
+		{
+			name:     "omitted column names cannot be anchored with binary logging off",
+			tableMap: namelessTable(),
+			row:      []interface{}{"alice"},
+			status:   sqlmock.NewRows(binlogStatusColumns),
+			wantErr:  ErrNoBinlogPosition,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, mock := newMockDB(t)
+			if tc.status != nil {
+				mock.ExpectQuery(jdbc.MySQLCDCColumnMetadataQuery()).WithArgs("shop", "orders").
+					WillReturnRows(sqlmock.NewRows([]string{"name", "type", "collation"}).AddRow("name", "varchar(32)", "utf8mb4_general_ci"))
+				mock.ExpectQuery(jdbc.MySQLCDCTableCollationQuery()).WithArgs("shop", "orders").
+					WillReturnRows(sqlmock.NewRows([]string{"collation"}).AddRow("utf8mb4_general_ci"))
+				mock.ExpectQuery(jdbc.MySQLCDCSchemaCollationQuery()).WithArgs("shop").
+					WillReturnRows(sqlmock.NewRows([]string{"collation"}).AddRow("utf8mb4_general_ci"))
+				mock.ExpectQuery("SELECT @@version").WillReturnRows(sqlmock.NewRows([]string{"@@version"}).AddRow("8.4.2"))
+				mock.ExpectQuery(jdbc.MySQLMasterStatusQueryNew()).WillReturnRows(tc.status)
+			}
+			converter := tc.converter
+			if converter == nil {
+				converter = identityConverter
+			}
+			eventType := tc.eventType
+			if eventType == replication.UNKNOWN_EVENT {
+				eventType = replication.WRITE_ROWS_EVENTv2
+			}
+			filter := NewChangeFilter(client, Binlog{}, false, converter, types.NewStream("orders", "shop", nil).Wrap(0))
+
+			var got []map[string]interface{}
+			var gotBytes int64
+			err := filter.FilterRowsEvent(context.Background(),
+				&replication.RowsEvent{Table: tc.tableMap, Rows: [][]interface{}{tc.row}},
+				&replication.BinlogEvent{Header: &replication.EventHeader{EventType: eventType}},
+				mysql.Position{Name: "binlog.000003", Pos: 300},
+				func(_ context.Context, change abstract.CDCChange) error {
+					got = append(got, change.Data)
+					gotBytes += change.Bytes
+					return nil
+				})
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.want, got)
+			if tc.wantBytes != 0 {
+				require.Equal(t, tc.wantBytes, gotBytes)
+			}
 		})
 	}
 }

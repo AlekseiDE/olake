@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/datazip-inc/olake/tests/testutils"
+	"github.com/datazip-inc/olake/tests/testutils/integration"
 )
 
 // Streams v1 (--catalog / streams.json) coverage, run alongside the streams v2 suites.
@@ -22,7 +23,10 @@ func TestS3StreamsV1Sync(t *testing.T) {
 	for _, variant := range S3TestVariants {
 		t.Run(variant.Name, func(t *testing.T) {
 			t.Parallel()
-			s3SyncConfig(t, variant, testutils.WithStreamsV1()).TestSync(t)
+			cfg := s3SyncConfig(t, variant, testutils.WithStreamsV1())
+			cfg.TestSync(t, []integration.SyncRun{
+				{Mode: "incremental", SeedOp: "add", Iceberg: cfg.IncrementalSteps(), Parquet: cfg.IncrementalSteps()},
+			})
 		})
 	}
 }

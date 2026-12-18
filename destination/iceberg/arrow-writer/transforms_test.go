@@ -7,7 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/datazip-inc/olake/constants"
 	"github.com/datazip-inc/olake/types"
+	"github.com/datazip-inc/olake/utils/errs"
+	"github.com/datazip-inc/olake/utils/typeutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -192,13 +195,15 @@ func TestTransformValue(t *testing.T) {
 	raw := []byte{0, 1, 2, 3}
 
 	testCases := []struct {
-		name      string
-		transform string
-		colType   string
-		value     any
-		path      string
-		typed     any
-		wantErr   bool
+		name         string
+		transform    string
+		colType      string
+		value        any
+		path         string
+		typed        any
+		wantErr      bool
+		errCode      string // telemetry code when set
+		stateVersion int
 	}{
 		{
 			name:      "a null value is null under any transform",
@@ -279,6 +284,22 @@ func TestTransformValue(t *testing.T) {
 			value:     time.Time{},
 			path:      NULL,
 			typed:     nil,
+		},
+		{
+			name:      "identity date is days from 1970",
+			transform: "identity",
+			colType:   "date",
+			value:     typeutils.NewDate(ts),
+			path:      "2017-11-16",
+			typed:     int32(17486),
+		},
+		{
+			name:      "identity timestamp without zone is its wall clock as micros",
+			transform: "identity",
+			colType:   "timestamp",
+			value:     typeutils.NewDateTime(ts.In(time.FixedZone("IST", 19800))),
+			path:      "2017-11-17T04:01:08",
+			typed:     ts.Add(5*time.Hour + 30*time.Minute).UnixMicro(),
 		},
 		{
 			name:      "identity binary prints base64",
@@ -367,11 +388,141 @@ func TestTransformValue(t *testing.T) {
 			typed:     int32(419686),
 		},
 		{
-			name:      "a time transform needs a timestamp column",
+			name:      "day of a date",
+			transform: "day",
+			colType:   "date",
+			value:     typeutils.NewDate(ts),
+			path:      "2017-11-16",
+			typed:     int32(17486),
+		},
+		{
+			name:      "month of a date",
+			transform: "month",
+			colType:   "date",
+			value:     typeutils.NewDate(ts),
+			path:      "2017-11",
+			typed:     int32(574),
+		},
+		{
+			name:      "hour of a timestamp without zone",
+			transform: "hour",
+			colType:   "timestamp",
+			value:     typeutils.NewDateTime(ts),
+			path:      "2017-11-16-22",
+			typed:     int32(419686),
+		},
+		{
+			name:         "day before 1970 rounds down from state version 10",
+			transform:    "day",
+			colType:      "timestamptz",
+			value:        time.Date(1969, 12, 31, 12, 0, 0, 0, time.UTC),
+			stateVersion: 10,
+			path:         "1969-12-31",
+			typed:        int32(-1),
+		},
+		{
+			name:      "hour before 1970 rounds down",
+			transform: "hour",
+			colType:   "timestamp",
+			value:     typeutils.NewDateTime(time.Date(1969, 12, 31, 23, 30, 0, 0, time.UTC)),
+			path:      "1969-12-31-23",
+			typed:     int32(-1),
+		},
+		{
+			name:      "day of the last date mysql holds",
+			transform: "day",
+			colType:   "date",
+			value:     typeutils.NewDate(time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)),
+			path:      "9999-12-31",
+			typed:     int32(2932896),
+		},
+		{
+			name:         "a day before 1970 rounds toward zero below state version 10",
+			transform:    "day",
+			colType:      "timestamptz",
+			value:        time.Date(1969, 12, 31, 12, 0, 0, 0, time.UTC),
+			stateVersion: 9,
+			path:         "1969-12-31",
+			typed:        int32(0),
+		},
+		{
+			name:         "an hour before 1970 rounds toward zero below state version 10",
+			transform:    "hour",
+			colType:      "timestamptz",
+			value:        time.Date(1969, 12, 31, 23, 30, 0, 0, time.UTC),
+			stateVersion: 9,
+			path:         "1969-12-31-23",
+			typed:        int32(0),
+		},
+		{
+			name:         "a day after 1970 is unchanged below state version 10",
+			transform:    "day",
+			colType:      "timestamptz",
+			value:        ts,
+			stateVersion: 9,
+			path:         "2017-11-16",
+			typed:        int32(17486),
+		},
+		{
+			name:         "an hour after 1970 is unchanged below state version 10",
+			transform:    "hour",
+			colType:      "timestamptz",
+			value:        ts,
+			stateVersion: 9,
+			path:         "2017-11-16-22",
+			typed:        int32(419686),
+		},
+		{
+			name:         "a day after 2262 saturates below state version 10",
+			transform:    "day",
+			colType:      "timestamptz",
+			value:        time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC),
+			stateVersion: 9,
+			path:         "9999-12-31",
+			typed:        int32(106751),
+		},
+		{
+			name:         "an hour after 2262 saturates below state version 10",
+			transform:    "hour",
+			colType:      "timestamptz",
+			value:        time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC),
+			stateVersion: 9,
+			path:         "9999-12-31-00",
+			typed:        int32(2562047),
+		},
+		{
+			name:         "a day before 1677 saturates below state version 10",
+			transform:    "day",
+			colType:      "timestamptz",
+			value:        time.Date(1000, 1, 1, 0, 0, 0, 0, time.UTC),
+			stateVersion: 9,
+			path:         "1000-01-01",
+			typed:        int32(-106751),
+		},
+		{
+			name:         "an hour before 1677 saturates below state version 10",
+			transform:    "hour",
+			colType:      "timestamptz",
+			value:        time.Date(1000, 1, 1, 0, 0, 0, 0, time.UTC),
+			stateVersion: 9,
+			path:         "1000-01-01-00",
+			typed:        int32(-2562047),
+		},
+		{
+			name:      "a date has no hour",
+			transform: "hour",
+			colType:   "date",
+			value:     typeutils.NewDate(ts),
+			wantErr:   true,
+			errCode:   "iceberg.partition_hour_of_date",
+		},
+		{
+			name:      "a time transform needs a date or timestamp column",
 			transform: "year",
 			colType:   "long",
 			value:     int64(1),
 			wantErr:   true,
+			errCode:   "iceberg.partition_transform_unsupported_type",
 		},
 		{
 			name:      "bucket int hashes as spec",
@@ -394,6 +545,22 @@ func TestTransformValue(t *testing.T) {
 			transform: "bucket[2147483647]",
 			colType:   "timestamptz",
 			value:     ts,
+			path:      "99539207",
+			typed:     int32(99539207),
+		},
+		{
+			name:      "bucket date hashes as spec",
+			transform: "bucket[2147483647]",
+			colType:   "date",
+			value:     typeutils.NewDate(ts),
+			path:      "1494153226",
+			typed:     int32(1494153226),
+		},
+		{
+			name:      "bucket timestamp without zone hashes as spec",
+			transform: "bucket[2147483647]",
+			colType:   "timestamp",
+			value:     typeutils.NewDateTime(ts),
 			path:      "99539207",
 			typed:     int32(99539207),
 		},
@@ -558,18 +725,213 @@ func TestTransformValue(t *testing.T) {
 			value:     int32(1),
 			wantErr:   true,
 		},
+		{
+			name:      "a transform argument beyond an int is rejected",
+			transform: "bucket[99999999999999999999]",
+			colType:   "int",
+			value:     int32(1),
+			wantErr:   true,
+		},
+		{
+			name:      "identity rejects a boolean it cannot read",
+			transform: "identity",
+			colType:   "boolean",
+			value:     struct{}{},
+			wantErr:   true,
+		},
+		{
+			name:      "identity rejects an int it cannot read",
+			transform: "identity",
+			colType:   "int",
+			value:     struct{}{},
+			wantErr:   true,
+		},
+		{
+			name:      "identity rejects a long it cannot read",
+			transform: "identity",
+			colType:   "long",
+			value:     struct{}{},
+			wantErr:   true,
+		},
+		{
+			name:      "identity rejects a float it cannot read",
+			transform: "identity",
+			colType:   "float",
+			value:     struct{}{},
+			wantErr:   true,
+		},
+		{
+			name:      "identity rejects a double it cannot read",
+			transform: "identity",
+			colType:   "double",
+			value:     struct{}{},
+			wantErr:   true,
+		},
+		{
+			name:      "identity rejects a timestamp it cannot read",
+			transform: "identity",
+			colType:   "timestamptz",
+			value:     struct{}{},
+			wantErr:   true,
+		},
+		{
+			name:      "identity rejects a byte pointer that holds no bytes",
+			transform: "identity",
+			colType:   "binary",
+			value:     (*[]byte)(nil),
+			wantErr:   true,
+		},
+		{
+			name:      "a time transform rejects a timestamp it cannot read",
+			transform: "day",
+			colType:   "timestamptz",
+			value:     struct{}{},
+			wantErr:   true,
+		},
+		{
+			name:      "a time transform of the zero time is null",
+			transform: "day",
+			colType:   "timestamptz",
+			value:     time.Time{},
+			path:      NULL,
+			typed:     nil,
+		},
+		{
+			name:      "bucket rejects an int it cannot read",
+			transform: "bucket[4]",
+			colType:   "int",
+			value:     struct{}{},
+			wantErr:   true,
+		},
+		{
+			name:      "bucket rejects a long it cannot read",
+			transform: "bucket[4]",
+			colType:   "long",
+			value:     struct{}{},
+			wantErr:   true,
+		},
+		{
+			name:      "bucket rejects a timestamp it cannot read",
+			transform: "bucket[4]",
+			colType:   "timestamptz",
+			value:     struct{}{},
+			wantErr:   true,
+		},
+		{
+			name:      "bucket rejects a string column's value that is no string",
+			transform: "bucket[4]",
+			colType:   "string",
+			value:     int32(1),
+			wantErr:   true,
+		},
+		{
+			name:      "bucket rejects a decimal it cannot read",
+			transform: "bucket[4]",
+			colType:   "decimal(10, 2)",
+			value:     struct{}{},
+			wantErr:   true,
+		},
+		{
+			name:      "bucket rejects a byte pointer that holds no bytes",
+			transform: "bucket[4]",
+			colType:   "binary",
+			value:     (*[]byte)(nil),
+			wantErr:   true,
+		},
+		{
+			name:      "truncate rejects an int it cannot read",
+			transform: "truncate[4]",
+			colType:   "int",
+			value:     struct{}{},
+			wantErr:   true,
+		},
+		{
+			name:      "truncate rejects an int width beyond int32",
+			transform: "truncate[3000000000]",
+			colType:   "int",
+			value:     int32(1),
+			wantErr:   true,
+		},
+		{
+			name:      "truncate rejects a long it cannot read",
+			transform: "truncate[4]",
+			colType:   "long",
+			value:     struct{}{},
+			wantErr:   true,
+		},
+		{
+			name:      "truncate rejects a string column's value that is no string",
+			transform: "truncate[4]",
+			colType:   "string",
+			value:     int32(1),
+			wantErr:   true,
+		},
+		{
+			name:      "truncate rejects a decimal it cannot read",
+			transform: "truncate[4]",
+			colType:   "decimal(10, 2)",
+			value:     struct{}{},
+			wantErr:   true,
+		},
+		{
+			name:      "truncate rejects a byte pointer that holds no bytes",
+			transform: "truncate[4]",
+			colType:   "binary",
+			value:     (*[]byte)(nil),
+			wantErr:   true,
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			loaded := constants.LoadedStateVersion
+			constants.LoadedStateVersion = tc.stateVersion
+			t.Cleanup(func() { constants.LoadedStateVersion = loaded })
 			path, typed, err := TransformValue(tc.value, tc.transform, tc.colType)
 			if tc.wantErr {
 				require.Error(t, err)
+				if tc.errCode != "" {
+					require.Equal(t, tc.errCode, errs.From(err).Code)
+				}
 				return
 			}
 			require.NoError(t, err)
 			require.Equal(t, tc.path, path)
 			require.Equal(t, tc.typed, typed)
+		})
+	}
+}
+
+func TestConstructColPath(t *testing.T) {
+	testCases := []struct {
+		name      string
+		transform string
+		want      string
+	}{
+		{
+			name:      "identity names the column",
+			transform: "identity",
+			want:      "created+at=a%2Fb",
+		},
+		{
+			name:      "bucket suffixes the column with bucket",
+			transform: "bucket[16]",
+			want:      "created+at_bucket=a%2Fb",
+		},
+		{
+			name:      "truncate suffixes the column with trunc",
+			transform: "truncate[3]",
+			want:      "created+at_trunc=a%2Fb",
+		},
+		{
+			name:      "a time transform suffixes the column with its unit",
+			transform: "day",
+			want:      "created+at_day=a%2Fb",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, ConstructColPath("a/b", "created at", tc.transform))
 		})
 	}
 }

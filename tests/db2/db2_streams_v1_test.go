@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/datazip-inc/olake/tests/testutils"
+	"github.com/datazip-inc/olake/tests/testutils/integration"
 )
 
 // Streams v1 (--catalog / streams.json) coverage, run alongside the streams v2 suites.
@@ -15,5 +16,8 @@ func TestDB2StreamsV1Discover(t *testing.T) {
 
 func TestDB2StreamsV1Sync(t *testing.T) {
 	t.Parallel()
-	db2SyncConfig(t, testutils.WithStreamsV1()).TestSync(t)
+	cfg := db2SyncConfig(t, setDB2ExpectedRows, testutils.WithStreamsV1())
+	cfg.TestSync(t, []integration.SyncRun{
+		{Mode: "incremental", SeedOp: "add", Iceberg: cfg.IncrementalSteps(), Parquet: cfg.IncrementalSteps()},
+	})
 }

@@ -226,7 +226,7 @@ func (p *Parquet) Write(_ context.Context, records []types.RawRecord) error {
 			if err := p.checkFixedWidths(record.Data); err != nil {
 				return destination.WriteFailure(fmt.Errorf("failed to write in parquet file: %w", err))
 			}
-			if err := p.encodeDecimals(record.Data); err != nil {
+			if err := p.encodeValues(record.Data); err != nil {
 				return destination.WriteFailure(fmt.Errorf("failed to write in parquet file: %w", err))
 			}
 			_, err = partitionFile.writer.Write([]any{record.Data})
@@ -268,11 +268,26 @@ func (p *Parquet) checkFixedWidths(data map[string]any) error {
 	return nil
 }
 
-// encodeDecimals replaces each decimal value with what its column stores: the unscaled integer as an
-// int32 up to 9 digits, an int64 up to 18, else its fixed width of big-endian two's complement bytes.
-func (p *Parquet) encodeDecimals(data map[string]any) error {
+// encodeValues replaces each value parquet-go cannot write as is with what its column stores. A date
+// becomes its days from 1970 (parquet-go counts a time.Time's days through time.Sub, which saturates
+// outside 1677-2262), and a DateTime becomes the time.Time it embeds, as parquet-go writes only
+// that type to a timestamp column. A decimal becomes its unscaled integer: an int32 up to 9 digits, an int64
+// up to 18, else its fixed width of big-endian two's complement bytes.
+func (p *Parquet) encodeValues(data map[string]any) error {
 	for column, value := range data {
-		if _, isDecimal := value.(typeutils.Decimal); !isDecimal || p.schema[column] == nil {
+		switch v := value.(type) {
+		case typeutils.Date:
+			data[column] = v.EpochDays()
+			continue
+		case typeutils.DateTime:
+			data[column] = v.Time
+			continue
+		case typeutils.Decimal:
+			// encoded below, by its column's precision
+		default:
+			continue
+		}
+		if p.schema[column] == nil {
 			continue
 		}
 		ok, precision, scale := types.IsDecimal(p.schema[column].Type())

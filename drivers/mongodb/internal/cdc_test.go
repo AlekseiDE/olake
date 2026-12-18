@@ -3,21 +3,28 @@ package driver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/datazip-inc/olake/drivers/abstract"
+	"github.com/datazip-inc/olake/drivers/mongodb/internal/mongodbtest"
 	"github.com/datazip-inc/olake/types"
+	"github.com/datazip-inc/olake/utils/testutils"
+	"github.com/datazip-inc/olake/utils/testutils/testhandler"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 const (
 	// an insert event token whose _id is a long above the int32 range, and its type bits
-	longIDTokenData    = "826AFECC2C00000B832B042C0100296E5A1004E70BAF1BFE604A458CA395D58242B1BC463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002F0411677236000004" //nolint:gosec // false positive: a change stream resume token, not a credential
+	longIDTokenData    = "826AFECC2C00000B832B042C0100296E5A1004E70BAF1BFE604A458CA395D58242B1BC463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002F0411677236000004"
 	changeStreamTestNS = "app.orders"
 )
 
@@ -514,6 +521,367 @@ func TestResumeTokenOfOneStreamDoesNotReachAnother(t *testing.T) {
 			data, resumeToken = pendingCursors(m, other)
 			assert.Equal(mt, otherToken, data, "_data of orders._typeBits")
 			assert.Equal(mt, savedToken(otherToken, false), resumeToken, "whole token of orders._typeBits")
+		})
+	}
+}
+
+// longIDEvent writes a document whose _id makes the server refuse to resume from its event's _data alone, and returns that _data.
+func longIDEvent(t *testing.T, collection *mongo.Collection) string {
+	t.Helper()
+	events, err := collection.Watch(t.Context(), mongo.Pipeline{})
+	require.NoError(t, err)
+	defer events.Close(context.Background())
+	_, err = collection.InsertOne(t.Context(), bson.D{{Key: "_id", Value: int64(1) << 40}})
+	require.NoError(t, err)
+	require.True(t, events.Next(t.Context()), events.Err())
+	return events.Current.Lookup("_id", cdcCursorField).StringValue()
+}
+
+func TestMongoStreamChanges(t *testing.T) {
+	testutils.UseStateFile(t)
+	alice := bson.D{{Key: "_id", Value: int32(1)}, {Key: "name", Value: "alice"}}
+	errUnwritable := errors.New("destination is unwritable")
+	testCases := []struct {
+		name string
+		// preImages keeps each document as it was before a change, for the change stream to send.
+		preImages bool
+		// before changes the state PreCDC saved, and returns the position the destination kept.
+		before      func(t *testing.T, m *Mongo, stream *types.ConfiguredStream, users *mongo.Collection) any
+		write       func(ctx context.Context, users *mongo.Collection) error
+		canceled    bool
+		callbackErr error
+		want        []abstract.CDCChange
+		wantErr     string
+	}{
+		{
+			name: "streams an insert",
+			write: func(ctx context.Context, users *mongo.Collection) error {
+				_, err := users.InsertOne(ctx, alice)
+				return err
+			},
+			want: []abstract.CDCChange{
+				{Kind: "insert", Data: map[string]any{"_id": int32(1), "name": "alice"}},
+			},
+		},
+		{
+			name: "streams an update with the whole document",
+			write: func(ctx context.Context, users *mongo.Collection) error {
+				if _, err := users.InsertOne(ctx, alice); err != nil {
+					return err
+				}
+				_, err := users.UpdateOne(ctx, bson.D{{Key: "_id", Value: int32(1)}}, bson.D{{Key: "$set", Value: bson.D{{Key: "name", Value: "bob"}}}})
+				return err
+			},
+			want: []abstract.CDCChange{
+				{Kind: "insert", Data: map[string]any{"_id": int32(1), "name": "alice"}},
+				{Kind: "update", Data: map[string]any{"_id": int32(1), "name": "bob"}},
+			},
+		},
+		{
+			name: "streams a delete with only the document key",
+			write: func(ctx context.Context, users *mongo.Collection) error {
+				if _, err := users.InsertOne(ctx, alice); err != nil {
+					return err
+				}
+				_, err := users.DeleteOne(ctx, bson.D{{Key: "_id", Value: int32(1)}})
+				return err
+			},
+			want: []abstract.CDCChange{
+				{Kind: "insert", Data: map[string]any{"_id": int32(1), "name": "alice"}},
+				{Kind: "delete", Data: map[string]any{"_id": int32(1)}},
+			},
+		},
+		{
+			name:      "streams a delete with the whole document when the collection keeps pre-images",
+			preImages: true,
+			write: func(ctx context.Context, users *mongo.Collection) error {
+				if _, err := users.InsertOne(ctx, alice); err != nil {
+					return err
+				}
+				_, err := users.DeleteOne(ctx, bson.D{{Key: "_id", Value: int32(1)}})
+				return err
+			},
+			want: []abstract.CDCChange{
+				{Kind: "insert", Data: map[string]any{"_id": int32(1), "name": "alice"}},
+				{Kind: "delete", Data: map[string]any{"_id": int32(1), "name": "alice"}},
+			},
+		},
+		{
+			name: "streams a replace as an update with the new document",
+			write: func(ctx context.Context, users *mongo.Collection) error {
+				if _, err := users.InsertOne(ctx, alice); err != nil {
+					return err
+				}
+				_, err := users.ReplaceOne(ctx, bson.D{{Key: "_id", Value: int32(1)}}, bson.D{{Key: "nick", Value: "al"}})
+				return err
+			},
+			want: []abstract.CDCChange{
+				{Kind: "insert", Data: map[string]any{"_id": int32(1), "name": "alice"}},
+				{Kind: "update", Data: map[string]any{"_id": int32(1), "nick": "al"}},
+			},
+		},
+		{
+			name: "a change the destination cannot take fails the stream",
+			write: func(ctx context.Context, users *mongo.Collection) error {
+				_, err := users.InsertOne(ctx, alice)
+				return err
+			},
+			callbackErr: errUnwritable,
+			wantErr:     "destination is unwritable",
+		},
+		{
+			name: "a stream without a saved resume token fails",
+			before: func(_ *testing.T, m *Mongo, stream *types.ConfiguredStream, _ *mongo.Collection) any {
+				m.state.SetCursor(stream, cdcCursorField, nil)
+				return nil
+			},
+			wantErr: "resume token not found for stream",
+		},
+		{
+			name: "a resume token the server cannot read fails",
+			before: func(_ *testing.T, m *Mongo, stream *types.ConfiguredStream, _ *mongo.Collection) any {
+				m.state.SetCursor(stream, cdcCursorField, "not a token")
+				return nil
+			},
+			wantErr: "failed to open change stream",
+		},
+		{
+			name: "a state that keeps only the _data of its token, as older versions do, resumes after that event",
+			before: func(t *testing.T, m *Mongo, stream *types.ConfiguredStream, users *mongo.Collection) any {
+				m.state.SetCursor(stream, cdcCursorField, longIDEvent(t, users))
+				m.state.SetCursor(stream, cdcResumeTokenField, nil)
+				return nil
+			},
+			write: func(ctx context.Context, users *mongo.Collection) error {
+				_, err := users.InsertOne(ctx, alice)
+				return err
+			},
+			want: []abstract.CDCChange{
+				{Kind: "insert", Data: map[string]any{"_id": int32(1), "name": "alice"}},
+			},
+		},
+		{
+			name: "a whole token that an older version left behind when it moved _data is not used",
+			before: func(t *testing.T, m *Mongo, stream *types.ConfiguredStream, users *mongo.Collection) any {
+				m.state.SetCursor(stream, cdcCursorField, longIDEvent(t, users))
+				return nil
+			},
+			write: func(ctx context.Context, users *mongo.Collection) error {
+				_, err := users.InsertOne(ctx, alice)
+				return err
+			},
+			want: []abstract.CDCChange{
+				{Kind: "insert", Data: map[string]any{"_id": int32(1), "name": "alice"}},
+			},
+		},
+		{
+			name: "a state that keeps only the _data of a token between events resumes from it",
+			before: func(_ *testing.T, m *Mongo, stream *types.ConfiguredStream, _ *mongo.Collection) any {
+				m.state.SetCursor(stream, cdcResumeTokenField, nil)
+				return nil
+			},
+			write: func(ctx context.Context, users *mongo.Collection) error {
+				_, err := users.InsertOne(ctx, alice)
+				return err
+			},
+			want: []abstract.CDCChange{
+				{Kind: "insert", Data: map[string]any{"_id": int32(1), "name": "alice"}},
+			},
+		},
+		{
+			name: "changes the destination committed before their state was lost are not sent again",
+			before: func(t *testing.T, m *Mongo, _ *types.ConfiguredStream, users *mongo.Collection) any {
+				_, err := users.InsertOne(t.Context(), alice)
+				require.NoError(t, err)
+				committed, err := m.StreamChanges(t.Context(), 0, nil, func(context.Context, abstract.CDCChange) error { return nil })
+				require.NoError(t, err)
+				return committed
+			},
+		},
+		{
+			name: "a destination that keeps only the _data of its token, as older versions do, is not sent those changes again",
+			before: func(t *testing.T, _ *Mongo, _ *types.ConfiguredStream, users *mongo.Collection) any {
+				return longIDEvent(t, users)
+			},
+		},
+		{
+			name:     "a canceled sync fails",
+			canceled: true,
+			wantErr:  context.Canceled.Error(),
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Every case writes the same document to the same collection, so a change leaking between databases shows in got.
+			t.Parallel()
+			config := testConfig(testhandler.New(t), mongodbtest.Source)
+			m := &Mongo{config: config}
+			require.NoError(t, m.Setup(t.Context()))
+			t.Cleanup(func() { _ = m.Close(context.Background()) })
+			createOpts := options.CreateCollection()
+			if tc.preImages {
+				createOpts.SetChangeStreamPreAndPostImages(bson.D{{Key: "enabled", Value: true}})
+			}
+			require.NoError(t, m.client.Database(config.Database).CreateCollection(t.Context(), "users", createOpts))
+			m.SetupState(&types.State{RWMutex: &sync.RWMutex{}, Type: types.StreamType})
+			stream := types.NewStream("users", config.Database, nil).Wrap(0)
+			require.NoError(t, m.PreCDC(t.Context(), []types.StreamInterface{stream}))
+			users := m.client.Database(config.Database).Collection("users")
+			committed := map[string]any{}
+			if tc.before != nil {
+				committed[stream.ID()] = tc.before(t, m, stream, users)
+			}
+			if tc.write != nil {
+				require.NoError(t, tc.write(t.Context(), users))
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+
+			var got []abstract.CDCChange
+			collect := func(_ context.Context, change abstract.CDCChange) error {
+				got = append(got, abstract.CDCChange{Kind: change.Kind, Data: change.Data})
+				return tc.callbackErr
+			}
+			_, err := m.StreamChanges(ctx, 0, committed, collect)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, m.PostCDC(t.Context(), 0))
+			require.Equal(t, tc.want, got)
+
+			// The position it saved is one the server resumes from, with nothing lost or sent twice.
+			_, err = users.InsertOne(t.Context(), bson.D{{Key: "_id", Value: int32(2)}})
+			require.NoError(t, err)
+			got = nil
+			_, err = m.StreamChanges(t.Context(), 0, nil, collect)
+			require.NoError(t, err)
+			require.Equal(t, []abstract.CDCChange{{Kind: "insert", Data: map[string]any{"_id": int32(2)}}}, got)
+		})
+	}
+}
+
+func TestMongoPreCDC(t *testing.T) {
+	testutils.UseStateFile(t)
+	testCases := []struct {
+		name     string
+		canceled bool
+		wantErr  string
+	}{
+		{
+			name: "saves the current resume token of a stream without one",
+		},
+		{
+			name:     "a canceled start fails",
+			canceled: true,
+			wantErr:  "failed to open change stream",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := setupTestMongo(t, "users", nil)
+			m.SetupState(&types.State{RWMutex: &sync.RWMutex{}, Type: types.StreamType})
+			stream := types.NewStream("users", m.config.Database, nil).Wrap(0)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+
+			err := m.PreCDC(ctx, []types.StreamInterface{stream})
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			data, ok := m.state.GetCursor(stream, cdcCursorField).(string)
+			require.True(t, ok)
+			require.NotEmpty(t, data)
+			// The whole token is saved next to its _data.
+			resumeToken, _ := m.state.GetCursor(stream, cdcResumeTokenField).(map[string]any)
+			require.Equal(t, data, resumeToken[cdcCursorField])
+		})
+	}
+}
+
+func TestMongoPostCDC(t *testing.T) {
+	testutils.UseStateFile(t)
+	reached := &cdcPosition{data: "8200", resumeToken: map[string]any{"_data": "8200"}}
+	testCases := []struct {
+		name string
+		// pending is the position StreamChanges reached; nil when it reached none.
+		pending         *cdcPosition
+		canceled        bool
+		wantData        any
+		wantResumeToken any
+		wantErr         error
+	}{
+		{
+			name:            "saves the position the stream reached",
+			pending:         reached,
+			wantData:        "8200",
+			wantResumeToken: map[string]any{"_data": "8200"},
+		},
+		{
+			name:            "a stream that reached no position keeps the saved one",
+			wantData:        "8100",
+			wantResumeToken: map[string]any{"_data": "8100"},
+		},
+		{
+			name:            "a canceled run keeps the saved position",
+			pending:         reached,
+			canceled:        true,
+			wantData:        "8100",
+			wantResumeToken: map[string]any{"_data": "8100"},
+			wantErr:         context.Canceled,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := types.NewStream("users", "app", nil).Wrap(0)
+			m := &Mongo{streams: []types.StreamInterface{stream}}
+			m.SetupState(&types.State{RWMutex: &sync.RWMutex{}, Type: types.StreamType})
+			m.state.SetCursor(stream, cdcResumeTokenField, map[string]any{"_data": "8100"})
+			m.state.SetCursor(stream, cdcCursorField, "8100")
+			if tc.pending != nil {
+				m.cdcCursor.Store(stream.ID(), *tc.pending)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+
+			require.ErrorIs(t, m.PostCDC(ctx, 0), tc.wantErr)
+			require.Equal(t, tc.wantData, m.state.GetCursor(stream, cdcCursorField))
+			require.Equal(t, tc.wantResumeToken, m.state.GetCursor(stream, cdcResumeTokenField))
+		})
+	}
+}
+
+func TestMongoChangeStreamConfig(t *testing.T) {
+	testCases := []struct {
+		name           string
+		wantSequential bool
+		wantParallel   bool
+		wantConcurrent bool
+	}{
+		{
+			// Each collection has its own change stream, which starts once its backfill is done.
+			name:           "streams each collection on its own, concurrently",
+			wantConcurrent: true,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			sequential, parallel, concurrent := (&Mongo{}).ChangeStreamConfig()
+			require.Equal(t, tc.wantSequential, sequential)
+			require.Equal(t, tc.wantParallel, parallel)
+			require.Equal(t, tc.wantConcurrent, concurrent)
 		})
 	}
 }

@@ -1,0 +1,99 @@
+# Iceberg catalogs (JDBC, REST, Hive, Glue) with the MinIO warehouse they write to, and Azurite, apart from the stack beside this folder.
+# utils/testutils/testutils.mk starts them for the unit tests; host ports avoid that stack and 50051.
+name: olake-catalog
+
+services:
+  minio:
+    image: olakego/minio:RELEASE.2025-04-03T14-56-28Z
+    container_name: olake-catalog-minio
+    environment:
+      MINIO_ROOT_USER: olake
+      MINIO_ROOT_PASSWORD: olake-testhandler
+    command: ["server", "/data"]
+    ports:
+      - "127.0.0.1:19000:9000"
+
+  # Azure Blob Storage for the Parquet writer, with the flags the stack beside this folder runs it with.
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:3.37.0
+    container_name: olake-catalog-azurite
+    command: ["azurite-blob", "--blobHost", "0.0.0.0", "--blobPort", "11000", "--loose", "--skipApiVersionCheck"]
+    ports:
+      - "127.0.0.1:11001:11000"
+
+  iceberg-rest:
+    image: apache/iceberg-rest-fixture:1.10.1
+    container_name: olake-catalog-iceberg-rest
+    environment:
+      CATALOG_WAREHOUSE: s3://warehouse/iceberg_rest/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+      AWS_ACCESS_KEY_ID: olake
+      AWS_SECRET_ACCESS_KEY: olake-testhandler
+      AWS_REGION: us-east-1
+    depends_on:
+      - minio
+    ports:
+      - "127.0.0.1:18181:8181"
+
+  # Writes namespace folders to MinIO itself, hence the S3A jars; path-style access has no env switch.
+  hive-metastore:
+    image: apache/hive:4.2.0
+    container_name: olake-catalog-hive-metastore
+    environment:
+      SERVICE_NAME: metastore
+      HADOOP_OPTIONAL_TOOLS: hadoop-aws
+      S3_ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: olake
+      AWS_SECRET_ACCESS_KEY: olake-testhandler
+    entrypoint: bash
+    command:
+      - -c
+      - 'sed -i "s|</configuration>|<property><name>fs.s3a.path.style.access</name><value>true</value></property></configuration>|" /opt/hive/conf/core-site.xml.template && exec /entrypoint.sh'
+    depends_on:
+      - minio
+    ports:
+      - "127.0.0.1:19083:9083"
+
+  # Moto emulates the AWS Glue API in memory and checks no signatures.
+  glue:
+    image: motoserver/moto:5.2.5
+    container_name: olake-catalog-glue
+    ports:
+      - "127.0.0.1:15000:5000"
+
+  # Keeps the JDBC catalog's tables in its own database, apart from the drivers' Postgres.
+  postgres:
+    image: postgres:15
+    container_name: olake-catalog-postgres
+    environment:
+      POSTGRES_USER: olake
+      POSTGRES_PASSWORD: olake-testhandler
+      POSTGRES_DB: olake_testhandler_catalog
+    ports:
+      - "127.0.0.1:15432:5432"
+
+  # The Iceberg writer JVM every unit test shares, on the JDBC catalog and its warehouse; make iceberg.jar builds the jar.
+  # Host port 15051, not 50051: a writer that a test starts kills whatever listens on 50051.
+  iceberg-writer:
+    image: eclipse-temurin:17-jre
+    container_name: olake-catalog-iceberg-writer
+    environment:
+      AWS_ACCESS_KEY_ID: olake
+      AWS_SECRET_ACCESS_KEY: olake-testhandler
+      AWS_REGION: us-east-1
+    volumes:
+      - ../../olake-iceberg-java-writer/target/olake-iceberg-java-writer-0.0.1-SNAPSHOT.jar:/opt/olake-iceberg-java-writer.jar:ro
+    command:
+      - java
+      - -Xmx1g
+      - -XX:+ExitOnOutOfMemoryError
+      - -jar
+      - /opt/olake-iceberg-java-writer.jar
+      - '{"port":"50051","catalog-name":"olake_iceberg","catalog-impl":"org.apache.iceberg.jdbc.JdbcCatalog","uri":"jdbc:postgresql://postgres:5432/olake_testhandler_catalog","jdbc.user":"olake","jdbc.password":"olake-testhandler","warehouse":"s3a://warehouse/iceberg_jdbc","table-prefix":"","write.format.default":"parquet","arrow-writer-enabled":"true","io-impl":"org.apache.iceberg.io.ResolvingFileIO","s3.client-factory-impl":"io.olake.iceberg.OlakeS3ClientFactory","s3.endpoint":"http://minio:9000","s3.path-style-access":"true","s3.ssl-enabled":"false","s3.access-key-id":"olake","s3.secret-access-key":"olake-testhandler","s3.region":"us-east-1"}'
+    depends_on:
+      - minio
+      - postgres
+    ports:
+      - "127.0.0.1:15051:50051"

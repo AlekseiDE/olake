@@ -14,12 +14,12 @@ import (
 	"go.mongodb.org/mongo-driver/mongo"
 )
 
-// mixedIDDestination is one destination the mixed _id suite syncs to, with how to empty its table
-// and how Spark reads it.
+// mixedIDDestination is one destination the mixed _id suite syncs to, with how to empty its tables
+// and how Spark reads one.
 type mixedIDDestination struct {
 	name   string
 	config string
-	reset  func(t *testing.T, db, table string) error
+	reset  func(t *testing.T, db string, tables []string) error
 	// source returns what a Spark query reads the table from: a view over the parquet files, or the iceberg table
 	source func(ctx context.Context, t *testing.T, db, table string) (string, error)
 }
@@ -29,7 +29,7 @@ var mixedIDDestinations = []mixedIDDestination{
 	{
 		name:   "parquet",
 		config: "parquet_s3_destination.json",
-		reset:  testutils.DeleteParquetTable,
+		reset:  testutils.DeleteParquetTables,
 		source: func(ctx context.Context, t *testing.T, db, table string) (string, error) {
 			spark, err := testutils.SparkSession(ctx, t)
 			if err != nil {
@@ -42,8 +42,8 @@ var mixedIDDestinations = []mixedIDDestination{
 	{
 		name:   "iceberg",
 		config: "iceberg_s3_destination.json",
-		reset: func(t *testing.T, db, table string) error {
-			testutils.DropIcebergTable(t, table, db)
+		reset: func(t *testing.T, db string, tables []string) error {
+			testutils.DropIcebergTables(t, tables, db)
 			return nil
 		},
 		source: func(ctx context.Context, t *testing.T, db, table string) (string, error) {
@@ -134,32 +134,39 @@ func TestMongodbMixedIDSync(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	cfg := mongodbTestConfig(t)
-	table := cfg.GetTableName()
+	// the default table: the table operations below run on every table the config lists
+	cfg.Tables = map[string]*testutils.TableSpec{mongodbDefaultTableKey: {}}
 	defer func() {
 		if testutils.KeepTestData() {
 			return
 		}
 		cfg.ExecuteQuery(context.WithoutCancel(ctx), t, cfg, "drop")
 		for _, dest := range mixedIDDestinations {
-			if err := dest.reset(t, cfg.DestinationDB, table); err != nil {
+			if err := dest.reset(t, cfg.DestinationDB, cfg.TableNames()); err != nil {
 				t.Logf("cleanup: failed to reset the %s table: %v", dest.name, err)
 			}
 		}
 	}()
 
-	_, err := cfg.RenderCatalog("")
+	_, err := cfg.RenderCatalog("", cfg.CatalogTables())
 	require.NoError(t, err, "failed to render the catalog")
 	require.NoError(t, cfg.IsolateDestinationDB(), "failed to isolate the destination database")
-	require.NoError(t, testutils.UpdateSelectedStreams(cfg, cfg.Namespace, "", "", []string{table}, nil), "failed to select the stream")
+	selections := make([]testutils.StreamSelection, 0, len(cfg.Tables))
+	for _, table := range cfg.TableNames() {
+		selections = append(selections, testutils.StreamSelection{Name: table})
+	}
+	require.NoError(t, testutils.UpdateSelectedStreams(cfg, cfg.Namespace, selections), "failed to select the streams")
 	// mixed _id types land in one destination column only when the data stays a JSON document
 	require.NoError(t, cfg.Catalog().Edit(func(doc map[string]any) error {
-		entry := testutils.SelectedStreamEntry(doc, cfg.Namespace, table)
-		if entry == nil {
-			return fmt.Errorf("stream %s not selected", table)
+		for _, table := range cfg.TableNames() {
+			entry := testutils.SelectedStreamEntry(doc, cfg.Namespace, table)
+			if entry == nil {
+				return fmt.Errorf("stream %s not selected", table)
+			}
+			// mixed _id types are supported only with normalization off: with it on, the _id column type comes
+			// from discover's sample, and a type the sample missed fails the sync
+			entry["normalization"] = false
 		}
-		// mixed _id types are supported only with normalization off: with it on, the _id column type comes
-		// from discover's sample, and a type the sample missed fails the sync
-		entry["normalization"] = false
 		return nil
 	}), "failed to turn off normalization")
 
@@ -202,52 +209,67 @@ func TestMongodbMixedIDSync(t *testing.T) {
 					cfg.ExecuteQuery(ctx, t, cfg, tc.seed.seedOp)
 					docs := tc.seed.docs()
 
-					require.NoError(t, dest.reset(t, cfg.DestinationDB, table), "failed to reset the %s table", dest.name)
+					require.NoError(t, dest.reset(t, cfg.DestinationDB, cfg.TableNames()), "failed to reset the %s table", dest.name)
 					require.NoError(t, testutils.RunSync(ctx, t, cfg, dest.config, false), "fresh sync failed")
-					verifyMixedIDRows(ctx, t, dest, cfg.DestinationDB, table, docs)
+					verifyMixedIDRows(ctx, t, dest, cfg.DestinationDB, cfg.TableNames(), docs)
 					if tc.chunks == nil {
 						return
 					}
 
 					// the fresh sync left a state with its resume token and no chunks left to read
-					require.NoError(t, setStateChunks(cfg.GetFilePath("state.json"), table, tc.chunks), "failed to write chunks into the state")
-					require.NoError(t, dest.reset(t, cfg.DestinationDB, table), "failed to reset the %s table", dest.name)
+					require.NoError(t, setStateChunks(cfg.GetFilePath("state.json"), cfg.TableNames(), tc.chunks), "failed to write chunks into the state")
+					require.NoError(t, dest.reset(t, cfg.DestinationDB, cfg.TableNames()), "failed to reset the %s table", dest.name)
 					require.NoError(t, testutils.RunSync(ctx, t, cfg, dest.config, true), "resumed sync failed")
-					verifyMixedIDRows(ctx, t, dest, cfg.DestinationDB, table, docs)
+					verifyMixedIDRows(ctx, t, dest, cfg.DestinationDB, cfg.TableNames(), docs)
 				})
 			}
 		})
 	}
 }
 
-// setStateChunks replaces the backfill chunks of a stream in a state file.
-func setStateChunks(statePath, table string, chunks []any) error {
+// setStateChunks replaces the backfill chunks of each named stream in a state file.
+func setStateChunks(statePath string, tables []string, chunks []any) error {
 	return testutils.EditJSONFile(statePath, func(doc map[string]any) error {
 		streams, _ := doc["streams"].([]any)
-		for _, raw := range streams {
-			stream, ok := raw.(map[string]any)
-			if !ok || stream["stream"] != table {
-				continue
+		for _, table := range tables {
+			found := false
+			for _, raw := range streams {
+				stream, ok := raw.(map[string]any)
+				if !ok || stream["stream"] != table {
+					continue
+				}
+				state, ok := stream["state"].(map[string]any)
+				if !ok {
+					return fmt.Errorf("stream %s has no state", table)
+				}
+				state["chunks"] = chunks
+				found = true
+				break
 			}
-			state, ok := stream["state"].(map[string]any)
-			if !ok {
-				return fmt.Errorf("stream %s has no state", table)
+			if !found {
+				return fmt.Errorf("stream %s not found in state", table)
 			}
-			state["chunks"] = chunks
-			return nil
 		}
-		return fmt.Errorf("stream %s not found in state", table)
+		return nil
 	})
 }
 
-// verifyMixedIDRows checks that the destination table holds every seed document exactly once, read
-// by backfill, with the _olake_id the seed expects for its _id type.
-func verifyMixedIDRows(ctx context.Context, t *testing.T, dest mixedIDDestination, db, table string, docs []mixedIDDoc) {
+// verifyMixedIDRows checks that each named destination table holds every seed document exactly once,
+// read by backfill, with the _olake_id the seed expects for its _id type.
+func verifyMixedIDRows(ctx context.Context, t *testing.T, dest mixedIDDestination, db string, tables []string, docs []mixedIDDoc) {
+	t.Helper()
+	for _, table := range tables {
+		verifyMixedIDTableRows(ctx, t, dest, db, table, docs)
+	}
+}
+
+// verifyMixedIDTableRows checks one destination table for verifyMixedIDRows.
+func verifyMixedIDTableRows(ctx context.Context, t *testing.T, dest mixedIDDestination, db, table string, docs []mixedIDDoc) {
 	t.Helper()
 	spark, err := testutils.SparkSession(ctx, t)
 	require.NoError(t, err, "failed to connect to Spark Connect")
 	source, err := dest.source(ctx, t, db, table)
-	require.NoError(t, err, "failed to open the %s table", dest.name)
+	require.NoErrorf(t, err, "failed to open the %s table %s", dest.name, table)
 
 	df, err := spark.Sql(ctx, fmt.Sprintf("SELECT CAST(_olake_id AS STRING) AS olake_id, _op_type, get_json_object(data, '$.seq') AS seq FROM %s", source))
 	require.NoError(t, err, "failed to query the %s table", dest.name)
@@ -273,5 +295,5 @@ func verifyMixedIDRows(ctx context.Context, t *testing.T, dest mixedIDDestinatio
 			missing = append(missing, fmt.Sprintf("seq %d (_id %T %v)", seq, doc.id, doc.id))
 		}
 	}
-	require.Equal(t, 0, len(missing), "documents missing from the %s table: %v", dest.name, missing)
+	require.Equalf(t, 0, len(missing), "documents missing from the %s table %s: %v", dest.name, table, missing)
 }

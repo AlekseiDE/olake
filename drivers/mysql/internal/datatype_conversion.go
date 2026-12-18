@@ -16,6 +16,11 @@ func mysqlTypeToDataTypes() map[string]types.DataType {
 	if !utils.IsBinarySupported() {
 		binaryTypeMapping = types.String
 	}
+	dateTypeMapping := types.Date
+	datetimeTypeMapping := types.DateTime
+	if !utils.IsFixedTimeSupported() {
+		dateTypeMapping, datetimeTypeMapping = types.Timestamp, types.Timestamp
+	}
 	return map[string]types.DataType{
 		// Integer types
 		"tinyint":            types.Int32,
@@ -58,13 +63,13 @@ func mysqlTypeToDataTypes() map[string]types.DataType {
 		"mediumblob": binaryTypeMapping,
 		"longblob":   binaryTypeMapping,
 
-		// Date and time types
-		"date":      types.Timestamp,
+		// Date and time types: DATE and DATETIME carry no zone, TIMESTAMP is an instant
+		"date":      dateTypeMapping,
 		"timestamp": types.Timestamp,
-		"datetime":  types.Timestamp,
+		"datetime":  datetimeTypeMapping,
 		"year":      types.Int64,
 
-		// time and datetime types treated as string for now
+		// TIME can be an elapsed time past 24 hours, so it stays a string
 		"time": types.String,
 
 		// JSON type

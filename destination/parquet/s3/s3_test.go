@@ -1,30 +1,29 @@
 package s3
 
 import (
-	"context"
 	"errors"
-	"io"
+	"fmt"
 	"net/http"
-	"net/url"
 	"os"
-	"sort"
-	"strings"
-	"sync"
+	"path/filepath"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/awserr"
-	"github.com/aws/aws-sdk-go/aws/client/metadata"
-	"github.com/aws/aws-sdk-go/aws/request"
 	awss3 "github.com/aws/aws-sdk-go/service/s3"
-	"github.com/aws/aws-sdk-go/service/s3/s3iface"
 	"github.com/aws/aws-sdk-go/service/s3/s3manager"
 	"github.com/stretchr/testify/require"
+
+	"github.com/datazip-inc/olake/destination/destinationtest"
 )
 
-func testMemoryS3Store() (*Store, *memoryS3) {
-	inner := newMemoryS3()
-	return NewWithClient(inner, &memoryUploader{store: inner}, "bucket", ""), inner
+// newStore opens a store on a MinIO bucket of the test's own.
+func newStore(t *testing.T) (*Store, *destinationtest.Bucket) {
+	t.Helper()
+	bucket := destinationtest.NewS3Bucket(t)
+	store, err := New(Config{Bucket: bucket.Name, Region: "us-east-1", AccessKey: bucket.User, SecretKey: bucket.Key, S3Endpoint: bucket.Endpoint})
+	require.NoError(t, err)
+	return store, bucket
 }
 
 func TestS3ObjectKey(t *testing.T) {
@@ -95,245 +94,405 @@ func TestNewS3Store(t *testing.T) {
 	})
 }
 
-func TestS3DeletePrefixGCSUsesIndividualDeletes(t *testing.T) {
-	ctx := context.Background()
-	store, inner := testMemoryS3Store()
-	store.gcs = true
-	inner.put("root/namespace/table/data.parquet", []byte("table-data"))
-	inner.put("root/namespace/table/_olake_2pc/staged.parquet", []byte("staged"))
-	inner.put("root/namespace/table_backup/data.parquet", []byte("sibling"))
-	require.NoError(t, store.DeletePrefix(ctx, "root/namespace/table/"))
-	require.Empty(t, inner.keys("root/namespace/table/"))
-	require.Equal(t, []byte("sibling"), inner.get("root/namespace/table_backup/data.parquet"))
-}
+func TestStorePut(t *testing.T) {
+	testCases := []struct {
+		name string
+		// stored is what the key held before.
+		stored  string
+		refused bool
+		wantErr string
+	}{
+		{
+			name: "stores an object",
+		},
+		{
+			name:   "replaces an object",
+			stored: "old",
+		},
+		{
+			name:    "a bucket that refuses the object fails",
+			refused: true,
+			wantErr: "403",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, bucket := newStore(t)
+			if tc.stored != "" {
+				bucket.Put("table/metadata.json", []byte(tc.stored))
+			}
+			if tc.refused {
+				bucket.FailNext(http.MethodPut, "table/metadata.json")
+			}
 
-func TestS3PutGetListCopyDelete(t *testing.T) {
-	ctx := context.Background()
-	store, inner := testMemoryS3Store()
-
-	require.NoError(t, store.Put(ctx, "root/namespace/table/data.parquet", []byte("table-data")))
-	got, err := store.Get(ctx, "root/namespace/table/data.parquet")
-	require.NoError(t, err)
-	require.Equal(t, []byte("table-data"), got)
-
-	_, err = store.Get(ctx, "root/namespace/table/missing.parquet")
-	require.Error(t, err)
-	require.True(t, store.IsNotFound(err))
-
-	require.NoError(t, store.Copy(ctx, "root/namespace/table/data.parquet", "root/namespace/table/copy.parquet"))
-	require.Equal(t, []byte("table-data"), inner.get("root/namespace/table/copy.parquet"))
-
-	keys, err := store.List(ctx, "root/namespace/table/")
-	require.NoError(t, err)
-	require.Equal(t, []string{"root/namespace/table/copy.parquet", "root/namespace/table/data.parquet"}, keys)
-
-	require.NoError(t, store.Delete(ctx, "root/namespace/table/copy.parquet"))
-	require.Nil(t, inner.get("root/namespace/table/copy.parquet"))
-}
-
-func TestS3UploadFile(t *testing.T) {
-	ctx := context.Background()
-	store, inner := testMemoryS3Store()
-
-	file, err := os.CreateTemp(t.TempDir(), "upload-*.parquet")
-	require.NoError(t, err)
-	_, err = file.Write([]byte("file-bytes"))
-	require.NoError(t, err)
-	_, err = file.Seek(0, 0)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, file.Close()) })
-
-	require.NoError(t, store.UploadFile(ctx, "root/namespace/table/upload.parquet", file))
-	require.Equal(t, []byte("file-bytes"), inner.get("root/namespace/table/upload.parquet"))
-}
-
-func TestS3DeletePrefix(t *testing.T) {
-	ctx := context.Background()
-	store, inner := testMemoryS3Store()
-	inner.put("root/namespace/table/data.parquet", []byte("table-data"))
-	inner.put("root/namespace/table/_olake_2pc/staged.parquet", []byte("staged"))
-	inner.put("root/namespace/table_backup/data.parquet", []byte("sibling"))
-
-	require.NoError(t, store.DeletePrefix(ctx, "root/namespace/table/"))
-	require.Empty(t, inner.keys("root/namespace/table/"))
-	require.Equal(t, []byte("sibling"), inner.get("root/namespace/table_backup/data.parquet"))
-}
-
-type memoryS3 struct {
-	s3iface.S3API
-	mu       sync.Mutex
-	objects  map[string][]byte
-	failures map[string]error
-}
-
-func newMemoryS3() *memoryS3 {
-	return &memoryS3{
-		objects:  make(map[string][]byte),
-		failures: make(map[string]error),
+			err := store.Put(t.Context(), "table/metadata.json", []byte("new"))
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "new", string(bucket.Get("table/metadata.json")))
+		})
 	}
 }
 
-func (m *memoryS3) PutObjectWithContext(_ aws.Context, input *awss3.PutObjectInput, _ ...request.Option) (*awss3.PutObjectOutput, error) {
-	key := aws.StringValue(input.Key)
-	if err := m.failure(memoryS3Put, key); err != nil {
-		return nil, err
+func TestStoreUploadFile(t *testing.T) {
+	testCases := []struct {
+		name    string
+		size    int64
+		refused bool
+		wantErr string
+	}{
+		{
+			name: "stores a file",
+			size: 10,
+		},
+		{
+			name: "stores a file that takes more than one part",
+			size: 2*s3manager.DefaultUploadPartSize + 10,
+		},
+		{
+			name:    "a bucket that refuses the file fails",
+			size:    10,
+			refused: true,
+			wantErr: "403",
+		},
 	}
-	data, err := io.ReadAll(input.Body)
-	if err != nil {
-		return nil, err
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, bucket := newStore(t)
+			data := make([]byte, tc.size)
+			for index := range data {
+				data[index] = byte(index % 251)
+			}
+			path := filepath.Join(t.TempDir(), "data.parquet")
+			require.NoError(t, os.WriteFile(path, data, 0o600))
+			file, err := os.Open(path)
+			require.NoError(t, err)
+			defer file.Close()
+			if tc.refused {
+				bucket.FailNext(http.MethodPut, "table/data.parquet")
+			}
+
+			err = store.UploadFile(t.Context(), "table/data.parquet", file)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, string(data) == string(bucket.Get("table/data.parquet")), "the object is not the file")
+		})
 	}
-	m.put(key, data)
-	return &awss3.PutObjectOutput{}, nil
 }
 
-func (m *memoryS3) GetObjectWithContext(_ aws.Context, input *awss3.GetObjectInput, _ ...request.Option) (*awss3.GetObjectOutput, error) {
-	data := m.get(aws.StringValue(input.Key))
-	if data == nil {
-		return nil, awserr.New(awss3.ErrCodeNoSuchKey, "object not found", nil)
+func TestStoreGet(t *testing.T) {
+	testCases := []struct {
+		name string
+		key  string
+		// otherBucket reads from a bucket that does not exist.
+		otherBucket bool
+		want        string
+		wantErr     string
+		// wantNotFound is whether the store takes the error for a missing object.
+		wantNotFound bool
+	}{
+		{
+			name: "reads an object",
+			key:  "table/metadata.json",
+			want: "checkpoint",
+		},
+		{
+			name:         "a missing object is not found",
+			key:          "table/finish.json",
+			wantErr:      awss3.ErrCodeNoSuchKey,
+			wantNotFound: true,
+		},
+		{
+			name:        "a missing bucket is no missing object",
+			key:         "table/metadata.json",
+			otherBucket: true,
+			wantErr:     awss3.ErrCodeNoSuchBucket,
+		},
 	}
-	return &awss3.GetObjectOutput{Body: io.NopCloser(strings.NewReader(string(data)))}, nil
-}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, bucket := newStore(t)
+			bucket.Put("table/metadata.json", []byte("checkpoint"))
+			if tc.otherBucket {
+				store.bucket += "-other"
+			}
 
-func (m *memoryS3) ListObjectsPagesWithContext(_ aws.Context, input *awss3.ListObjectsInput, fn func(*awss3.ListObjectsOutput, bool) bool, _ ...request.Option) error {
-	keys := m.keys(aws.StringValue(input.Prefix))
-	objects := make([]*awss3.Object, 0, len(keys))
-	for _, key := range keys {
-		objects = append(objects, &awss3.Object{Key: aws.String(key)})
+			got, err := store.Get(t.Context(), tc.key)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Equal(t, tc.wantNotFound, store.IsNotFound(err))
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, string(got))
+		})
 	}
-	fn(&awss3.ListObjectsOutput{Contents: objects}, true)
-	return nil
 }
 
-func (m *memoryS3) CopyObjectWithContext(_ aws.Context, input *awss3.CopyObjectInput, _ ...request.Option) (*awss3.CopyObjectOutput, error) {
-	source := strings.TrimPrefix(aws.StringValue(input.CopySource), aws.StringValue(input.Bucket)+"/")
-	source, err := url.PathUnescape(source)
-	if err != nil {
-		return nil, err
+func TestStoreList(t *testing.T) {
+	many := make([]string, 1001)
+	for index := range many {
+		many[index] = fmt.Sprintf("table/%04d.parquet", index)
 	}
-	if err := m.failure(memoryS3Copy, source); err != nil {
-		return nil, err
+	testCases := []struct {
+		name    string
+		stored  []string
+		refused bool
+		want    []string
+		wantErr string
+	}{
+		{
+			name:   "lists the objects under the prefix, not its sibling's",
+			stored: []string{"table/a.parquet", "table/day=1/b.parquet", "table_backup/c.parquet"},
+			want:   []string{"table/a.parquet", "table/day=1/b.parquet"},
+		},
+		{
+			name:   "lists more objects than one answer holds",
+			stored: many,
+			want:   many,
+		},
+		{
+			name: "lists nothing under an unused prefix",
+		},
+		{
+			name:    "a bucket that refuses to list fails",
+			refused: true,
+			wantErr: "403",
+		},
 	}
-	data := m.get(source)
-	if data == nil {
-		return nil, awserr.New(awss3.ErrCodeNoSuchKey, "copy source not found", nil)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, bucket := newStore(t)
+			for _, key := range tc.stored {
+				bucket.Put(key, nil)
+			}
+			if tc.refused {
+				bucket.FailNext(http.MethodGet, "")
+			}
+
+			got, err := store.List(t.Context(), "table/")
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
 	}
-	m.put(aws.StringValue(input.Key), data)
-	return &awss3.CopyObjectOutput{}, nil
 }
 
-func (m *memoryS3) DeleteObjectWithContext(_ aws.Context, input *awss3.DeleteObjectInput, _ ...request.Option) (*awss3.DeleteObjectOutput, error) {
-	key := aws.StringValue(input.Key)
-	if err := m.failure(memoryS3Delete, key); err != nil {
-		return nil, err
+func TestStoreCopy(t *testing.T) {
+	testCases := []struct {
+		name    string
+		source  string
+		missing bool
+		wantErr string
+	}{
+		{
+			name:   "copies an object",
+			source: "table/_olake_2pc/data.parquet",
+		},
+		{
+			name:   "copies an object whose partition value has characters a URL escapes",
+			source: "table/_olake_2pc/city=São Paulo & 50%20+#?/data.parquet",
+		},
+		{
+			name:    "a missing object fails",
+			source:  "table/_olake_2pc/data.parquet",
+			missing: true,
+			wantErr: awss3.ErrCodeNoSuchKey,
+		},
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.objects, key)
-	return &awss3.DeleteObjectOutput{}, nil
-}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, bucket := newStore(t)
+			if !tc.missing {
+				bucket.Put(tc.source, []byte("rows"))
+			}
 
-func (m *memoryS3) listOutput(prefix string) *awss3.ListObjectsOutput {
-	keys := m.keys(prefix)
-	objects := make([]*awss3.Object, 0, len(keys))
-	for _, key := range keys {
-		objects = append(objects, &awss3.Object{Key: aws.String(key)})
+			err := store.Copy(t.Context(), tc.source, "table/data.parquet")
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "rows", string(bucket.Get("table/data.parquet")))
+			require.Equal(t, "rows", string(bucket.Get(tc.source)))
+		})
 	}
-	return &awss3.ListObjectsOutput{Contents: objects, IsTruncated: aws.Bool(false)}
 }
 
-func (m *memoryS3) ListObjectsWithContext(_ aws.Context, input *awss3.ListObjectsInput, _ ...request.Option) (*awss3.ListObjectsOutput, error) {
-	return m.listOutput(aws.StringValue(input.Prefix)), nil
-}
-
-func (m *memoryS3) ListObjectsRequest(input *awss3.ListObjectsInput) (*request.Request, *awss3.ListObjectsOutput) {
-	out := m.listOutput(aws.StringValue(input.Prefix))
-	op := &request.Operation{Name: "ListObjects", HTTPMethod: "GET", HTTPPath: "/"}
-	req := request.New(aws.Config{}, metadata.ClientInfo{}, request.Handlers{}, nil, op, input, out)
-	req.Handlers.Send.Clear()
-	req.Handlers.Unmarshal.Clear()
-	req.Handlers.UnmarshalMeta.Clear()
-	req.Handlers.Validate.Clear()
-	req.Handlers.Send.PushBack(func(r *request.Request) {
-		listed := m.listOutput(aws.StringValue(input.Prefix))
-		*out = *listed
-		r.HTTPResponse = &http.Response{StatusCode: 200, Body: http.NoBody}
-	})
-	return req, out
-}
-
-func (m *memoryS3) DeleteObjectsWithContext(_ aws.Context, input *awss3.DeleteObjectsInput, _ ...request.Option) (*awss3.DeleteObjectsOutput, error) {
-	if input.Delete == nil {
-		return &awss3.DeleteObjectsOutput{}, nil
+func TestStoreDelete(t *testing.T) {
+	testCases := []struct {
+		name    string
+		key     string
+		refused bool
+		want    []string
+		wantErr string
+	}{
+		{
+			name: "deletes one object",
+			key:  "table/a.parquet",
+			want: []string{"table/b.parquet"},
+		},
+		{
+			name: "an object that is already gone is no error",
+			key:  "table/c.parquet",
+			want: []string{"table/a.parquet", "table/b.parquet"},
+		},
+		{
+			name:    "a bucket that refuses the delete fails",
+			key:     "table/a.parquet",
+			refused: true,
+			wantErr: "403",
+		},
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, obj := range input.Delete.Objects {
-		delete(m.objects, aws.StringValue(obj.Key))
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, bucket := newStore(t)
+			bucket.Put("table/a.parquet", nil)
+			bucket.Put("table/b.parquet", nil)
+			if tc.refused {
+				bucket.FailNext(http.MethodDelete, tc.key)
+			}
+
+			err := store.Delete(t.Context(), tc.key)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, bucket.Keys(""))
+		})
 	}
-	return &awss3.DeleteObjectsOutput{}, nil
 }
 
-const (
-	memoryS3Put    = "put"
-	memoryS3Copy   = "copy"
-	memoryS3Delete = "delete"
-)
-
-func (m *memoryS3) failure(operation, key string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	failureKey := operation + ":" + key
-	err := m.failures[failureKey]
-	delete(m.failures, failureKey)
-	return err
-}
-
-func (m *memoryS3) put(key string, data []byte) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.objects[key] = append([]byte(nil), data...)
-}
-
-func (m *memoryS3) get(key string) []byte {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	data, exists := m.objects[key]
-	if !exists {
-		return nil
+func TestStoreDeletePrefix(t *testing.T) {
+	const batch, dataKey, stagedKey = http.MethodPost + " ", "table/data.parquet", "table/_olake_2pc/staged.parquet"
+	testCases := []struct {
+		name string
+		// gcs is a store on Google Cloud Storage, which has no batch deletes.
+		gcs bool
+		// more is how many objects the table has besides the two.
+		more int
+		// refused are the requests the bucket refuses, as method and key.
+		refused [][2]string
+		// wantBatch is whether the store asks for a batch delete.
+		wantBatch bool
+		wantErr   string
+	}{
+		{
+			name:      "deletes a table's objects in one batch",
+			wantBatch: true,
+		},
+		{
+			name:      "deletes them one by one when the bucket refuses the batch",
+			refused:   [][2]string{{http.MethodPost, ""}},
+			wantBatch: true,
+		},
+		{
+			name: "deletes them one by one on Google Cloud Storage",
+			gcs:  true,
+		},
+		{
+			name: "deletes more objects one by one than one listing holds",
+			gcs:  true,
+			more: 1000,
+		},
+		{
+			name:    "an object the bucket refuses to delete fails",
+			gcs:     true,
+			refused: [][2]string{{http.MethodDelete, stagedKey}},
+			wantErr: "403",
+		},
+		{
+			name:    "a bucket that refuses to list fails",
+			gcs:     true,
+			refused: [][2]string{{http.MethodGet, ""}},
+			wantErr: "failed to list objects for prefix table/",
+		},
+		{
+			name:    "a bucket that refuses the batch and the single deletes fails",
+			refused: [][2]string{{http.MethodPost, ""}, {http.MethodDelete, dataKey}},
+			wantErr: "fallback individual delete also failed",
+		},
 	}
-	return append([]byte(nil), data...)
-}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, bucket := newStore(t)
+			store.gcs = tc.gcs
+			for _, key := range []string{dataKey, stagedKey, "table_backup/data.parquet"} {
+				bucket.Put(key, nil)
+			}
+			for index := range tc.more {
+				bucket.Put(fmt.Sprintf("table/%04d.parquet", index), nil)
+			}
+			for _, request := range tc.refused {
+				bucket.FailNext(request[0], request[1])
+			}
 
-func (m *memoryS3) keys(prefix string) []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var keys []string
-	for key := range m.objects {
-		if strings.HasPrefix(key, prefix) {
-			keys = append(keys, key)
-		}
+			err := store.DeletePrefix(t.Context(), "table/")
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []string{"table_backup/data.parquet"}, bucket.Keys(""))
+			if tc.wantBatch {
+				require.Contains(t, bucket.Requests(), batch)
+			} else {
+				require.NotContains(t, bucket.Requests(), batch)
+			}
+		})
 	}
-	sort.Strings(keys)
-	return keys
 }
 
-type memoryUploader struct {
-	store *memoryS3
-}
-
-func (u *memoryUploader) Upload(input *s3manager.UploadInput, _ ...func(*s3manager.Uploader)) (*s3manager.UploadOutput, error) {
-	return u.UploadWithContext(context.Background(), input)
-}
-
-func (u *memoryUploader) UploadWithContext(_ aws.Context, input *s3manager.UploadInput, _ ...func(*s3manager.Uploader)) (*s3manager.UploadOutput, error) {
-	key := aws.StringValue(input.Key)
-	if err := u.store.failure(memoryS3Put, key); err != nil {
-		return nil, err
+func TestStoreIsRateLimitError(t *testing.T) {
+	refused := func(status int) error {
+		return awserr.NewRequestFailure(awserr.New("Refused", "refused", nil), status, "request-id")
 	}
-	data, err := io.ReadAll(input.Body)
-	if err != nil {
-		return nil, err
+	testCases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "no error",
+		},
+		{
+			name: "AWS throttles with 503",
+			err:  refused(http.StatusServiceUnavailable),
+			want: true,
+		},
+		{
+			name: "Google throttles with 429",
+			err:  fmt.Errorf("failed to delete: %w", refused(http.StatusTooManyRequests)),
+			want: true,
+		},
+		{
+			name: "a denied request",
+			err:  refused(http.StatusForbidden),
+		},
+		{
+			name: "an error without a response",
+			err:  errors.New("connection reset"),
+		},
 	}
-	u.store.put(key, data)
-	return &s3manager.UploadOutput{}, nil
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, (&Store{}).IsRateLimitError(tc.err))
+		})
+	}
 }

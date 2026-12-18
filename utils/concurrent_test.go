@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -116,6 +117,200 @@ func TestConcurrentAllRunsAllAndJoinsErrors(t *testing.T) {
 			assert.ErrorIs(t, err, errFirst)
 			assert.ErrorIs(t, err, errSecond)
 			assert.Equal(t, errors.Join(errFirst, errSecond).Error(), err.Error(), "errors are joined in array order")
+		})
+	}
+}
+
+// countUpTo yields 1, 2, ... last, then fails with err, or exits when err is nil.
+func countUpTo(last int, err error) *Next[int] {
+	return Yield(func(prev int) (bool, int, error) {
+		if prev < last {
+			return false, prev + 1, nil
+		}
+		return err == nil, 0, err
+	})
+}
+
+func TestConcurrentC(t *testing.T) {
+	errIterator := errors.New("iterator failed")
+	errExecute := errors.New("execute failed")
+	testCases := []struct {
+		name            string
+		parentCancelled bool
+		last            int
+		iteratorErr     error
+		failOn          int
+		wantErr         error
+		wantSequences   map[int]int64
+	}{
+		{
+			name:          "runs every yielded element with its sequence",
+			last:          4,
+			wantSequences: map[int]int64{1: 1, 2: 2, 3: 3, 4: 4},
+		},
+		{
+			name:        "returns the iterator error",
+			last:        2,
+			iteratorErr: errIterator,
+			wantErr:     errIterator,
+		},
+		{
+			name:    "returns an execution error",
+			last:    3,
+			failOn:  2,
+			wantErr: errExecute,
+		},
+		{
+			name:            "schedules nothing once the parent context is canceled",
+			parentCancelled: true,
+			last:            3,
+			wantSequences:   map[int]int64{},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.parentCancelled {
+				cancel()
+			}
+			var mu sync.Mutex
+			sequences := map[int]int64{}
+
+			err := ConcurrentC(ctx, countUpTo(tc.last, tc.iteratorErr), 2, func(_ context.Context, one int, sequence int64) error {
+				mu.Lock()
+				defer mu.Unlock()
+				sequences[one] = sequence
+				if one == tc.failOn {
+					return errExecute
+				}
+				return nil
+			})
+
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Equal(t, tc.wantSequences, sequences)
+		})
+	}
+}
+
+func TestNextNext(t *testing.T) {
+	testCases := []struct {
+		name        string
+		last        int
+		iteratorErr error
+		wantYields  int
+		wantPrevs   []int
+	}{
+		{
+			name:       "hands each element back to the producer until it exits",
+			last:       3,
+			wantYields: 3,
+			wantPrevs:  []int{0, 1, 2, 3},
+		},
+		{
+			name:        "stops at the producer error",
+			last:        2,
+			iteratorErr: errors.New("source closed"),
+			wantYields:  2,
+			wantPrevs:   []int{0, 1, 2},
+		},
+		{
+			name:       "a producer that exits at once yields nothing",
+			last:       0,
+			wantYields: 0,
+			wantPrevs:  []int{0},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var prevs []int
+			next := Yield(func(prev int) (bool, int, error) {
+				prevs = append(prevs, prev)
+				if prev < tc.last {
+					return false, prev + 1, nil
+				}
+				return tc.iteratorErr == nil, 0, tc.iteratorErr
+			})
+
+			// The bound stops a producer that never sees its last element from looping forever.
+			yields := 0
+			for yields <= tc.last && next.Next() {
+				yields++
+			}
+
+			assert.Equal(t, tc.wantYields, yields)
+			assert.Equal(t, tc.wantPrevs, prevs)
+		})
+	}
+}
+
+func TestConcurrentInGroup(t *testing.T) {
+	errExecute := errors.New("execute failed")
+	testCases := []struct {
+		name            string
+		parentCancelled bool
+		array           []string
+		failOn          int
+		wantErr         error
+		wantRan         map[int]string
+	}{
+		{
+			name:    "runs every element with its index",
+			array:   []string{"a", "b", "c"},
+			failOn:  -1,
+			wantRan: map[int]string{0: "a", 1: "b", 2: "c"},
+		},
+		{
+			name:    "Block returns an execution error",
+			array:   []string{"a", "b", "c"},
+			failOn:  1,
+			wantErr: errExecute,
+		},
+		{
+			name:            "schedules nothing once the group is canceled",
+			parentCancelled: true,
+			array:           []string{"a", "b"},
+			failOn:          -1,
+			wantRan:         map[int]string{},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.parentCancelled {
+				cancel()
+			}
+			group := NewCGroup(ctx)
+			var mu sync.Mutex
+			ran := map[int]string{}
+
+			ConcurrentInGroup(group, tc.array, func(_ context.Context, index int, one string) error {
+				mu.Lock()
+				defer mu.Unlock()
+				ran[index] = one
+				if index == tc.failOn {
+					return errExecute
+				}
+				return nil
+			})
+			err := group.Block()
+
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantRan, ran)
 		})
 	}
 }

@@ -8,6 +8,8 @@ services:
       MYSQL_USER: mysql
       MYSQL_PASSWORD: secret1234
       MYSQL_ROOT_PASSWORD: root1234  
+      # a server outside UTC (system_time_zone IST), so the suites catch values read in the server's zone
+      TZ: Asia/Kolkata
     ports:
       - "3306:3306"
     volumes:

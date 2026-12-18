@@ -103,7 +103,8 @@ func DropIcebergTable(t *testing.T, tableName, icebergDB string) {
 	}
 
 	fullTableName := fmt.Sprintf("%s.%s.%s", IcebergCatalog, icebergDB, tableName)
-	dropQuery := fmt.Sprintf("DROP TABLE IF EXISTS %s", fullTableName)
+	// PURGE deletes the table's committed files too; a plain DROP leaves them in the bucket.
+	dropQuery := fmt.Sprintf("DROP TABLE IF EXISTS %s PURGE", fullTableName)
 	t.Logf("Dropping Iceberg table: %s", dropQuery)
 
 	_, err = spark.Sql(ctx, dropQuery)
@@ -112,6 +113,15 @@ func DropIcebergTable(t *testing.T, tableName, icebergDB string) {
 		return
 	}
 	t.Logf("Successfully dropped Iceberg table: %s", fullTableName)
+}
+
+// DropIcebergTables runs DropIcebergTable on each named table of icebergDB. A table that fails to
+// drop is logged and the others are still dropped.
+func DropIcebergTables(t *testing.T, tableNames []string, icebergDB string) {
+	t.Helper()
+	for _, tableName := range tableNames {
+		DropIcebergTable(t, tableName, icebergDB)
+	}
 }
 
 // icebergMetadataFile is the part of an Iceberg metadata.json the readers here use.

@@ -3,8 +3,11 @@ package parser
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/datazip-inc/olake/types"
 	"github.com/stretchr/testify/assert"
@@ -651,4 +654,194 @@ func TestXMLParser_StreamRecords_EmptyRecordMidFile(t *testing.T) {
 	assert.Equal(t, "a", records[0]["name"])
 	assert.Empty(t, records[1])
 	assert.Equal(t, "b", records[2]["name"])
+}
+
+func TestXMLParserInferSchema(t *testing.T) {
+	testCases := []struct {
+		name    string
+		config  XMLConfig
+		reader  io.Reader
+		want    map[string]types.DataType
+		wantErr string
+	}{
+		{
+			name:    "a file that cannot be read fails",
+			config:  XMLConfig{},
+			reader:  iotest.ErrReader(errors.New("connection reset")),
+			wantErr: "failed to read XML file: connection reset",
+		},
+		{
+			name:   "a leaf left empty in every sampled row is typed string",
+			config: XMLConfig{RowIdentifier: "item"},
+			reader: strings.NewReader(`<root><item><name>Alice</name><note></note></item></root>`),
+			want:   map[string]types.DataType{"name": types.String, "note": types.String},
+		},
+		{
+			name:    "a whole document with broken markup fails",
+			config:  XMLConfig{},
+			reader:  strings.NewReader(`<root><a>1</b></root>`),
+			wantErr: "failed to parse XML",
+		},
+		{
+			name:    "a whole document with no element fails",
+			config:  XMLConfig{},
+			reader:  strings.NewReader(`<?xml version="1.0"?><!-- nothing here -->`),
+			wantErr: "empty XML document",
+		},
+		{
+			name:    "a whole document that opens with an end tag fails",
+			config:  XMLConfig{},
+			reader:  strings.NewReader(`</root>`),
+			wantErr: "xml token error",
+		},
+		{
+			name:   "an empty root is the document's only column, typed string",
+			config: XMLConfig{},
+			reader: strings.NewReader(`<root></root>`),
+			want:   map[string]types.DataType{"root": types.String},
+		},
+		{
+			name:   "a root holding only text is a string column",
+			config: XMLConfig{},
+			reader: strings.NewReader(`<root>hello</root>`),
+			want:   map[string]types.DataType{"root": types.String},
+		},
+		{
+			name:   "an empty row is sampled as a row with no fields",
+			config: XMLConfig{RowIdentifier: "item"},
+			reader: strings.NewReader(`<root><item/><item><name>Alice</name></item></root>`),
+			want:   map[string]types.DataType{"name": types.String},
+		},
+		{
+			name:   "a row cut off after a complete row keeps only the complete rows",
+			config: XMLConfig{RowIdentifier: "item"},
+			reader: strings.NewReader(`<root><item><name>Alice</name></item><item><city>Pune`),
+			want:   map[string]types.DataType{"name": types.String},
+		},
+		{
+			name:    "a first row with broken markup fails",
+			config:  XMLConfig{RowIdentifier: "item"},
+			reader:  strings.NewReader(`<root><item><name>Alice</nam></item></root>`),
+			wantErr: "failed to parse XML",
+		},
+		{
+			name:   "a row holding only text is keyed by the row tag",
+			config: XMLConfig{RowIdentifier: "item"},
+			reader: strings.NewReader(`<root><item>alpha</item><item>beta</item></root>`),
+			want:   map[string]types.DataType{"item": types.String},
+		},
+		{
+			name:   "comments and processing instructions inside a row are not columns",
+			config: XMLConfig{RowIdentifier: "item"},
+			reader: strings.NewReader(`<root><item><!-- note --><?pi x?><name>Alice</name></item></root>`),
+			want:   map[string]types.DataType{"name": types.String},
+		},
+		{
+			name:   "a default namespace declaration is not a column",
+			config: XMLConfig{RowIdentifier: "item"},
+			reader: strings.NewReader(`<root><item xmlns="urn:olake"><name>Alice</name></item></root>`),
+			want:   map[string]types.DataType{"name": types.String},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := types.NewStream("xml", "xml", nil)
+			_, err := NewXMLParser(tc.config, stream).InferSchema(context.Background(), tc.reader)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.True(t, IsDecodeFailure(err), "a decode error must carry the decode marker")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, columnTypes(t, stream))
+		})
+	}
+}
+
+func TestXMLParserStreamRecords(t *testing.T) {
+	testCases := []struct {
+		name        string
+		config      XMLConfig
+		input       string
+		canceled    bool
+		callbackErr error
+		want        []map[string]any
+		wantErr     string
+	}{
+		{
+			name:   "a whole document streams as one record keyed by its root",
+			config: XMLConfig{},
+			input:  `<root><id>1</id><name>Alice</name></root>`,
+			want: []map[string]any{
+				{"root": map[string]any{"id": "1", "name": "Alice"}},
+			},
+		},
+		{
+			name:     "a canceled context stops a whole document before it is read",
+			config:   XMLConfig{},
+			input:    `<root><id>1</id></root>`,
+			canceled: true,
+			wantErr:  context.Canceled.Error(),
+		},
+		{
+			name:    "a whole document with no element fails",
+			config:  XMLConfig{},
+			input:   `<!-- nothing here -->`,
+			wantErr: "failed to parse XML document: empty XML document",
+		},
+		{
+			name:        "a callback error stops a whole document",
+			config:      XMLConfig{},
+			input:       `<root><id>1</id></root>`,
+			callbackErr: errWriterClosed,
+			wantErr:     "failed to process record: writer closed",
+		},
+		{
+			name:     "a canceled context stops the rows before any row",
+			config:   XMLConfig{RowIdentifier: "item"},
+			input:    `<root><item><name>Alice</name></item></root>`,
+			canceled: true,
+			wantErr:  context.Canceled.Error(),
+		},
+		{
+			name:    "broken markup after a row fails the stream after that row",
+			config:  XMLConfig{RowIdentifier: "item"},
+			input:   `<root><item><name>Alice</name></item></oops>`,
+			want:    []map[string]any{{"name": "Alice"}},
+			wantErr: "error reading XML token at record 1",
+		},
+		{
+			name:    "a row with broken markup fails the stream at that row",
+			config:  XMLConfig{RowIdentifier: "item"},
+			input:   `<root><item><name>Alice</nam></item><item><name>Bob</name></item></root>`,
+			wantErr: "error reading XML token at record 0",
+		},
+		{
+			name:        "a callback error stops the rows",
+			config:      XMLConfig{RowIdentifier: "item"},
+			input:       `<root><item><name>Alice</name></item></root>`,
+			callbackErr: errWriterClosed,
+			wantErr:     "failed to process record: writer closed",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+			parser := NewXMLParser(tc.config, types.NewStream("xml", "xml", nil))
+			records, err := streamedRecords(ctx, parser, strings.NewReader(tc.input), tc.callbackErr)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.True(t, IsDecodeFailure(err), "a decode error must carry the decode marker")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.want, records)
+		})
+	}
 }

@@ -22,6 +22,9 @@ import (
 	"golang.org/x/mod/semver"
 )
 
+// icebergMaxInferredMetricColumns is Iceberg's write.metadata.metrics.max-inferred-column-defaults default.
+const icebergMaxInferredMetricColumns = 100
+
 // compareSyncMode asserts the upgrade run's destination for one scenario is indistinguishable from the reference run's.
 func compareSyncMode(t *testing.T, diag *diagnostics, policies *assertionPolicies, reference, upgraded *testutils.TestConfig, group compatibilityGroup, v compatibilitySyncMode, baselineRelease string) {
 	if reference.DriverVersion == upgraded.DriverVersion {
@@ -35,8 +38,17 @@ func compareSyncMode(t *testing.T, diag *diagnostics, policies *assertionPolicie
 	spark, err := testutils.SparkSession(ctx, t)
 	require.NoError(t, err, "failed to connect to Spark Connect server")
 
+	// Both sides were built from the same NewConfig, so they drive the same table keys.
+	for _, key := range sideTableKeys(reference) {
+		compareTable(ctx, t, diag, spark, policies, reference, upgraded, group, v, baselineRelease, key)
+	}
+}
+
+// compareTable asserts the upgrade run's destination table for one table key is indistinguishable
+// from the reference run's.
+func compareTable(ctx context.Context, t *testing.T, diag *diagnostics, spark sql.SparkSession, policies *assertionPolicies, reference, upgraded *testutils.TestConfig, group compatibilityGroup, v compatibilitySyncMode, baselineRelease, key string) {
 	referenceDB, upgradedDB := reference.DestinationDB, upgraded.DestinationDB
-	referenceTable, upgradedTable := reference.GetTableName(), upgraded.GetTableName()
+	referenceTable, upgradedTable := reference.TableName(key), upgraded.TableName(key)
 	var referenceOutput, upgradedOutput string
 	switch group.destination {
 	case "iceberg":
@@ -47,12 +59,12 @@ func compareSyncMode(t *testing.T, diag *diagnostics, policies *assertionPolicie
 		upgradedOutput = parquetView(ctx, t, spark, upgradedDB, upgradedTable, "upgraded")
 		if referenceOutput == "" || upgradedOutput == "" {
 			if (referenceOutput == "") != (upgradedOutput == "") {
-				diag.fatalf(t, "only one run produced parquet files for %s (reference %q, upgrade %q): the binaries disagree about whether this case writes output", v.name, referenceDB, upgradedDB)
+				diag.fatalf(t, "only one run produced parquet files for %s table %s (reference %q, upgrade %q): the binaries disagree about whether this case writes output", v.name, key, referenceDB, upgradedDB)
 			}
 			if !v.emptyFinalState {
-				diag.fatalf(t, "neither run left parquet files for %s (reference %q, upgrade %q), but its last case writes rows: both binaries produced nothing where output is expected", v.name, referenceDB, upgradedDB)
+				diag.fatalf(t, "neither run left parquet files for %s table %s (reference %q, upgrade %q), but its last case writes rows: both binaries produced nothing where output is expected", v.name, key, referenceDB, upgradedDB)
 			}
-			t.Logf("verified: neither run leaves parquet files for %s -- its last case is a delete-only batch, which writes none", v.name)
+			t.Logf("verified: neither run leaves parquet files for %s table %s -- its last case is a delete-only batch, which writes none", v.name, key)
 			return
 		}
 	default:
@@ -60,8 +72,8 @@ func compareSyncMode(t *testing.T, diag *diagnostics, policies *assertionPolicie
 	}
 
 	// typeOnly is the list the value comparison used, data_types rules included, so the metadata
-	// comparison exempts the same columns.
-	typeOnly := compareDestinationOutputs(ctx, t, diag, spark, referenceOutput, upgradedOutput, policies.typeOnly, baselineRelease)
+	// comparison exempts the same columns. referenceColumns is the reference schema's column count.
+	typeOnly, referenceColumns := compareDestinationOutputs(ctx, t, diag, spark, referenceOutput, upgradedOutput, policies.typeOnly, baselineRelease)
 
 	// The rows match; the metadata below is what readers and the next sync's resume consume, so it must match too.
 	var referenceMetadata, upgradedMetadata testutils.DestinationMetadata
@@ -71,10 +83,20 @@ func compareSyncMode(t *testing.T, diag *diagnostics, policies *assertionPolicie
 		referenceMetadata = testutils.ReadIcebergMetadata(ctx, t, spark, referenceOutput)
 		upgradedMetadata = testutils.ReadIcebergMetadata(ctx, t, spark, upgradedOutput)
 		partitionColumns = referenceMetadata.PartitionColumns
+		// Iceberg keeps column stats only for the first write.metadata.metrics.max-inferred-column-defaults
+		// (100) columns in table schema order. Olake builds that order from a Go map, so with more columns
+		// than that, which columns carry stats differs between two tables and is not an upgrade effect.
+		if referenceColumns > icebergMaxInferredMetricColumns {
+			t.Logf("column_stats not compared: %d columns exceed Iceberg's default of %d columns with stats, and which ones get them is not stable",
+				referenceColumns, icebergMaxInferredMetricColumns)
+			delete(referenceMetadata.Values, testutils.MetaColumnStats)
+			delete(upgradedMetadata.Values, testutils.MetaColumnStats)
+		}
 	case "parquet":
 		referenceMetadata = testutils.ReadParquetMetadata(ctx, t, referenceDB, referenceTable)
 		upgradedMetadata = testutils.ReadParquetMetadata(ctx, t, upgradedDB, upgradedTable)
-		partitionColumns = reference.PartitionColumns()
+		// both sides were set up from the same settings, so the reference side's stand for both
+		partitionColumns = reference.Tables[key].PartitionColumns(group.destination)
 	}
 	compareDestinationMetadata(t, diag, referenceMetadata, upgradedMetadata, opaquePartitions(partitionColumns, typeOnly), typeOnly)
 }
@@ -89,8 +111,6 @@ func icebergTable(ctx context.Context, t *testing.T, spark sql.SparkSession, db,
 
 // parquetView stands a temp view over one side's parquet output; "" means the side wrote no
 // files, which the caller treats as a comparable state (see the emptyFinalState assertion).
-// Do NOT SET spark.sql.parquet.mergeSchema on this session: it breaks every later direct file query
-// (UNSUPPORTED_DATASOURCE_FOR_DIRECT_QUERY), VerifyParquetSync's included.
 func parquetView(ctx context.Context, t *testing.T, spark sql.SparkSession, db, table, side string) string {
 	view := fmt.Sprintf("`compatibility_%s_%s`", side, table)
 	if err := testutils.CreateParquetView(ctx, t, spark, view, db, table); err != nil {
@@ -102,8 +122,9 @@ func parquetView(ctx context.Context, t *testing.T, spark sql.SparkSession, db, 
 
 // compareDestinationOutputs is the assertion. Order matters: a schema mismatch has to be reported before a
 // row query that would fail confusingly because of it. It returns the columns it compared by type only:
-// typeOnly plus the columns the "*" data_types rules resolve to against the reference schema.
-func compareDestinationOutputs(ctx context.Context, t *testing.T, diag *diagnostics, spark sql.SparkSession, referenceOutput, upgradedOutput string, typeOnly []string, baselineRelease string) []string {
+// typeOnly plus the columns the "*" data_types rules resolve to against the reference schema. It also
+// returns the reference schema's column count, so the caller does not describe the table again.
+func compareDestinationOutputs(ctx context.Context, t *testing.T, diag *diagnostics, spark sql.SparkSession, referenceOutput, upgradedOutput string, typeOnly []string, baselineRelease string) ([]string, int) {
 	// 1. Non-vacuity FIRST. Two empty tables satisfy every diff below, and an empty reference is a
 	//    plausible outcome, not a far-fetched one: a stream the baseline binary could not validate
 	//    is skipped with a Warn and the sync still exits 0 (protocol/sync.go, D3 in the doc). Without
@@ -163,7 +184,7 @@ func compareDestinationOutputs(ctx context.Context, t *testing.T, diag *diagnost
 	onlyInUpgraded := rowsOnlyIn(ctx, t, spark, upgradedOutput, referenceOutput, valueColumns)
 	if len(onlyInReference) == 0 && len(onlyInUpgraded) == 0 {
 		t.Logf("values identical: all %d rows match on all %d compared columns", referenceCount, len(valueColumns))
-		return typeOnly
+		return typeOnly, len(referenceSchema)
 	}
 
 	// Name the columns that actually differ before dumping rows -- with 30-odd columns, a row dump
@@ -173,7 +194,7 @@ func compareDestinationOutputs(ctx context.Context, t *testing.T, diag *diagnost
 	logSampleRows(t, diag, "only in the upgrade run", upgradedOutput, onlyInUpgraded)
 	diag.fatalf(t, "row values differ between the reference and upgrade runs: %d row(s) only in %s, %d row(s) only in %s",
 		len(onlyInReference), referenceOutput, len(onlyInUpgraded), upgradedOutput)
-	return typeOnly
+	return typeOnly, len(referenceSchema)
 }
 
 // reportColumnDiffs names the columns whose values differ, with a sample from each side. Runs one

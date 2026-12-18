@@ -1,21 +1,35 @@
 package driver
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
+	"maps"
 	"math"
 	"reflect"
+	"slices"
 	"testing"
+	"time"
+
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/jmoiron/sqlx"
+	"github.com/stretchr/testify/require"
 
 	"github.com/datazip-inc/olake/constants"
+	"github.com/datazip-inc/olake/drivers/mysql/internal/binlog"
+	"github.com/datazip-inc/olake/pkg/jdbc"
 	"github.com/datazip-inc/olake/types"
+	"github.com/datazip-inc/olake/utils"
+	"github.com/datazip-inc/olake/utils/testutils"
+	"github.com/datazip-inc/olake/utils/testutils/sshtest"
+	"github.com/datazip-inc/olake/utils/testutils/testhandler"
 	"github.com/datazip-inc/olake/utils/typeutils"
 )
 
 // mysqlPointWKB builds what MySQL returns for a geometry column: a 4-byte SRID
 // prefix followed by little-endian WKB.
 func mysqlPointWKB(x, y float64) []byte {
-	b := make([]byte, 4)
+	b := []byte{0, 0, 0, 0}
 	b = append(b, 1) // little-endian byte order marker
 	b = binary.LittleEndian.AppendUint32(b, 1)
 	b = binary.LittleEndian.AppendUint64(b, math.Float64bits(x))
@@ -354,6 +368,51 @@ func TestDataTypeConverter(t *testing.T) {
 			stateVersion: new(8),
 			expected:     float64(123.45),
 		},
+		// ===== date and time: DATE and DATETIME keep their wall clock, TIMESTAMP arrives in UTC =====
+		{
+			name:       "date keeps its day",
+			columnType: "date",
+			value:      []uint8("2024-03-10"),
+			expected:   typeutils.Date{Time: time.Date(2024, 3, 10, 0, 0, 0, 0, time.UTC)},
+		},
+		{
+			name:       "datetime keeps its wall clock",
+			columnType: "datetime(6)",
+			value:      []uint8("2024-03-10 02:30:00.123456"),
+			expected:   typeutils.DateTime{Time: time.Date(2024, 3, 10, 2, 30, 0, 123456000, time.UTC)},
+		},
+		{
+			name:       "timestamp text from the UTC session parses as UTC",
+			columnType: "timestamp(6)",
+			value:      []uint8("2024-03-10 02:30:00.123456"),
+			expected:   time.Date(2024, 3, 10, 2, 30, 0, 123456000, time.UTC),
+		},
+		{
+			name:       "datetime with five fraction digits keeps them",
+			columnType: "datetime(5)",
+			value:      []uint8("2024-03-10 02:30:00.12345"),
+			expected:   typeutils.DateTime{Time: time.Date(2024, 3, 10, 2, 30, 0, 123450000, time.UTC)},
+		},
+		{
+			name:       "timestamp with two fraction digits keeps them",
+			columnType: "timestamp(2)",
+			value:      []uint8("2024-03-10 02:30:00.12"),
+			expected:   time.Date(2024, 3, 10, 2, 30, 0, 120000000, time.UTC),
+		},
+		{
+			name:         "date at version 9 is a timestamp",
+			columnType:   "date",
+			value:        []uint8("2024-03-10"),
+			stateVersion: new(9),
+			expected:     time.Date(2024, 3, 10, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:         "datetime at version 9 is a timestamp",
+			columnType:   "datetime",
+			value:        []uint8("2024-03-10 02:30:00"),
+			stateVersion: new(9),
+			expected:     time.Date(2024, 3, 10, 2, 30, 0, 0, time.UTC),
+		},
 		// unmapped types fall through unchanged
 		{
 			name:       "unknown column type",
@@ -409,6 +468,379 @@ func TestDataTypeConverter(t *testing.T) {
 			if !reflect.DeepEqual(got, tc.expected) {
 				t.Fatalf("expected %#v (%T), got %#v (%T)", tc.expected, tc.expected, got, got)
 			}
+		})
+	}
+}
+
+func TestMySQLGetStreamNames(t *testing.T) {
+	testCases := []struct {
+		name   string
+		tables []string
+		// discovered, when set, answers the discover query through sqlmock instead of a live MySQL.
+		discovered *sqlmock.Rows
+		want       []string
+		wantErr    string
+	}{
+		{
+			name: "lists the tables of the configured database",
+			tables: []string{
+				`CREATE TABLE users (id int PRIMARY KEY)`,
+				`CREATE TABLE orders (id int PRIMARY KEY)`,
+			},
+			want: []string{"users", "orders"},
+		},
+		{
+			name: "a database without tables has no streams",
+		},
+		{
+			name:       "lists the tables the discover query returns",
+			discovered: sqlmock.NewRows([]string{"TABLE_NAME", "TABLE_SCHEMA"}).AddRow("users", "olake").AddRow("orders", "olake"),
+			want:       []string{"users", "orders"},
+		},
+		{
+			name:       "a row error fails discovery instead of returning the tables read so far",
+			discovered: sqlmock.NewRows([]string{"TABLE_NAME", "TABLE_SCHEMA"}).AddRow("users", "olake").AddRow("orders", "olake").RowError(1, errors.New("connection reset")),
+			wantErr:    "failed to iterate tables: connection reset",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var m *MySQL
+			if tc.discovered != nil {
+				var mock sqlmock.Sqlmock
+				m, mock = newMockMySQL(t)
+				m.config = &Config{Database: "olake"}
+				mock.ExpectQuery(jdbc.MySQLDiscoverTablesQuery()).WithArgs("olake").WillReturnRows(tc.discovered)
+			} else {
+				m = &MySQL{config: testConfig(testhandler.New(t))}
+				require.NoError(t, m.Setup(t.Context()))
+				t.Cleanup(func() { _ = m.Close() })
+				for _, table := range tc.tables {
+					_, err := m.client.ExecContext(t.Context(), table)
+					require.NoError(t, err)
+				}
+			}
+
+			got, err := m.GetStreamNames(t.Context())
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			want := make([]types.StreamID, 0, len(tc.want))
+			for _, name := range tc.want {
+				want = append(want, types.StreamID{Namespace: m.config.Database, Name: name})
+			}
+			require.ElementsMatch(t, want, got)
+		})
+	}
+}
+
+// TestBinlogTimeZone pins the zone binlog TIMESTAMP values are formatted in: UTC from state version 10
+// whatever the session asks for, the configured or server zone below it.
+func TestBinlogTimeZone(t *testing.T) {
+	t.Cleanup(func() { constants.LoadedStateVersion = constants.LatestStateVersion })
+	testCases := []struct {
+		name         string
+		stateVersion int
+		timeZone     string
+		serverZone   string // set when the server is asked for its zone
+		want         string
+	}{
+		{name: "version 10 is UTC without asking the server", stateVersion: 10, timeZone: "'+05:30'", want: "UTC"},
+		{name: "version 9 keeps the configured zone", stateVersion: 9, timeZone: "'+05:30'", want: "+05:30"},
+		{name: "version 9 asks the server", stateVersion: 9, serverZone: "+09:00", want: "+09:00"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			constants.LoadedStateVersion = tc.stateVersion
+			m, mock := newMockMySQL(t)
+			m.config = &Config{JDBCURLParams: map[string]string{}}
+			if tc.timeZone != "" {
+				m.config.JDBCURLParams["time_zone"] = tc.timeZone
+			}
+			// no client unless the case expects a query, so an unexpected one panics
+			var client *sqlx.DB
+			if tc.serverZone != "" {
+				client = m.client
+				mock.ExpectQuery(jdbc.MySQLTimeZoneQuery()).WillReturnRows(
+					sqlmock.NewRows([]string{"session", "global", "system"}).AddRow(tc.serverZone, "SYSTEM", "UTC"))
+			}
+			require.Equal(t, tc.want, m.binlogTimeZone(t.Context(), client).String())
+		})
+	}
+}
+
+func TestMySQLProduceSchema(t *testing.T) {
+	testCases := []struct {
+		name       string
+		statements []string
+		table      string
+		cdc        bool
+		canceled   bool
+		// wantColumns holds each column's types, Null among them when the column is nullable.
+		wantColumns      map[string][]types.DataType
+		wantPrimaryKey   []string
+		wantCursorFields []string
+		wantSyncModes    []types.SyncMode
+		wantErr          string
+	}{
+		{
+			name: "maps each column type and keeps nullable columns nullable",
+			statements: []string{
+				`CREATE TABLE accounts (
+					id int PRIMARY KEY,
+					visits bigint NOT NULL,
+					tiny tinyint,
+					name varchar(50),
+					bio text,
+					score double,
+					ratio float,
+					balance decimal(10,2),
+					token binary(16),
+					blob_data varbinary(10),
+					created datetime,
+					updated timestamp NULL,
+					born date,
+					made year,
+					alarm time,
+					payload json,
+					mood enum('calm', 'busy'),
+					spot point
+				)`,
+			},
+			table: "accounts",
+			wantColumns: map[string][]types.DataType{
+				"id":        {types.Int32},
+				"visits":    {types.Int64},
+				"tiny":      {types.Int32, types.Null},
+				"name":      {types.String, types.Null},
+				"bio":       {types.String, types.Null},
+				"score":     {types.Float64, types.Null},
+				"ratio":     {types.Float32, types.Null},
+				"balance":   {types.Decimal.Of(10, 2), types.Null},
+				"token":     {types.FixedBinaryOf(16), types.Null},
+				"blob_data": {types.Binary, types.Null},
+				"created":   {types.DateTime, types.Null},
+				"updated":   {types.Timestamp, types.Null},
+				"born":      {types.Date, types.Null},
+				"made":      {types.Int64, types.Null},
+				"alarm":     {types.String, types.Null},
+				"payload":   {types.String, types.Null},
+				"mood":      {types.String, types.Null},
+				"spot":      {types.String, types.Null},
+			},
+			wantPrimaryKey: []string{"id"},
+			wantCursorFields: []string{
+				"id",
+				"visits",
+				"tiny",
+				"name",
+				"bio",
+				"score",
+				"ratio",
+				"balance",
+				"token",
+				"blob_data",
+				"created",
+				"updated",
+				"born",
+				"made",
+				"alarm",
+				"payload",
+				"mood",
+				"spot",
+			},
+			wantSyncModes: []types.SyncMode{types.FULLREFRESH, types.INCREMENTAL},
+		},
+		{
+			name: "lists every column of a composite primary key",
+			statements: []string{
+				`CREATE TABLE order_lines (order_id int, line int, note varchar(20), PRIMARY KEY (order_id, line))`,
+			},
+			table: "order_lines",
+			wantColumns: map[string][]types.DataType{
+				"order_id": {types.Int32},
+				"line":     {types.Int32},
+				"note":     {types.String, types.Null},
+			},
+			wantPrimaryKey:   []string{"order_id", "line"},
+			wantCursorFields: []string{"order_id", "line", "note"},
+			wantSyncModes:    []types.SyncMode{types.FULLREFRESH, types.INCREMENTAL},
+		},
+		{
+			name: "a cdc source adds the binlog position columns and the cdc sync modes",
+			statements: []string{
+				`CREATE TABLE events (id bigint PRIMARY KEY)`,
+			},
+			table: "events",
+			cdc:   true,
+			wantColumns: map[string][]types.DataType{
+				"id":                     {types.Int64},
+				binlog.CDCBinlogFileName: {types.String, types.Null},
+				binlog.CDCBinlogFilePos:  {types.Int64, types.Null},
+			},
+			wantPrimaryKey:   []string{"id"},
+			wantCursorFields: []string{"id"},
+			wantSyncModes:    []types.SyncMode{types.FULLREFRESH, types.INCREMENTAL, types.CDC, types.STRICTCDC},
+		},
+		{
+			name: "a canceled discover fails",
+			statements: []string{
+				`CREATE TABLE events (id bigint PRIMARY KEY)`,
+			},
+			table:    "events",
+			canceled: true,
+			wantErr:  "failed to produce schema",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &MySQL{config: testConfig(testhandler.New(t))}
+			require.NoError(t, m.Setup(t.Context()))
+			t.Cleanup(func() { _ = m.Close() })
+			m.CDCSupport = tc.cdc
+			for _, statement := range tc.statements {
+				_, err := m.client.ExecContext(t.Context(), statement)
+				require.NoError(t, err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+
+			stream, err := m.ProduceSchema(ctx, types.StreamID{Namespace: m.config.Database, Name: tc.table})
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.ElementsMatch(t, slices.Collect(maps.Keys(tc.wantColumns)), stream.Schema.ColumnNames())
+			for column, want := range tc.wantColumns {
+				_, property := stream.Schema.GetProperty(column)
+				require.ElementsMatch(t, want, property.Type.Array(), "column %s", column)
+			}
+			require.ElementsMatch(t, tc.wantPrimaryKey, stream.SourceDefinedPrimaryKey.Array())
+			require.ElementsMatch(t, tc.wantCursorFields, stream.AvailableCursorFields.Array())
+			require.ElementsMatch(t, tc.wantSyncModes, stream.SupportedSyncModes.Array())
+		})
+	}
+}
+
+func TestMySQLSetup(t *testing.T) {
+	testCases := []struct {
+		name string
+		// configure edits this test's config before Setup
+		configure func(config *Config)
+		wantCDC   bool
+		// wantWaitTime is the initial_wait_time a CDC config keeps
+		wantWaitTime int
+		// wantZoneOffset is the UTC offset, in seconds, of the zone TIMESTAMP values are read in
+		wantZoneOffset int
+		// wantTLS is whether the server sees an encrypted connection
+		wantTLS bool
+		wantErr string
+	}{
+		{
+			name:      "connects for standard replication without cdc",
+			configure: func(*Config) {},
+		},
+		{
+			name: "a cdc config whose binlog prerequisites hold turns cdc on",
+			configure: func(config *Config) {
+				config.UpdateMethod = map[string]any{"initial_wait_time": 600}
+			},
+			wantCDC:      true,
+			wantWaitTime: 600,
+		},
+		{
+			name: "a cdc wait below the minimum is raised to the minimum",
+			configure: func(config *Config) {
+				config.UpdateMethod = map[string]any{"initial_wait_time": 10}
+			},
+			wantCDC:      true,
+			wantWaitTime: minCDCInitialWaitTime,
+		},
+		{
+			// from state version 10 TIMESTAMP values are read in UTC; TestBinlogTimeZone covers older state
+			name: "a time_zone parameter leaves TIMESTAMP values read in UTC",
+			configure: func(config *Config) {
+				config.JDBCURLParams = map[string]string{"time_zone": "'+05:30'"}
+			},
+		},
+		{
+			name: "an ssh bastion tunnels the connection",
+			configure: func(config *Config) {
+				config.SSHConfig = sshtest.Bastion(t)
+				config.Host = sshtest.PrivateHost
+			},
+		},
+		{
+			name: "ssl encrypts the connection",
+			configure: func(config *Config) {
+				config.SSLConfiguration = &utils.SSLConfig{Mode: utils.SSLModeRequire}
+			},
+			wantTLS: true,
+		},
+		{
+			name: "a server certificate that the given authority did not sign fails to connect",
+			configure: func(config *Config) {
+				config.SSLConfiguration = &utils.SSLConfig{Mode: utils.SSLModeVerifyCA, ServerCA: testutils.GenerateTestCerts().CACert}
+			},
+			wantErr: "certificate signed by unknown authority",
+		},
+		{
+			name: "a wrong password fails to connect",
+			configure: func(config *Config) {
+				config.Password = "not-the-password"
+			},
+			wantErr: "failed to ping database",
+		},
+		{
+			name: "a config without a host fails validation",
+			configure: func(config *Config) {
+				config.Host = ""
+			},
+			wantErr: "failed to validate config",
+		},
+		{
+			name: "a cdc config whose wait is not a number fails",
+			configure: func(config *Config) {
+				config.UpdateMethod = map[string]any{"initial_wait_time": "ten minutes"}
+			},
+			wantErr: "error unmarshalling from object",
+		},
+		{
+			// Nothing listens on port 1, so the bastion refuses the connection.
+			name: "a bastion that refuses the connection fails before the database is reached",
+			configure: func(config *Config) {
+				config.SSHConfig = &utils.SSHConfig{Host: testhandler.Host, Port: 1, Username: "olake", Password: "olake"}
+			},
+			wantErr: "failed to setup SSH connection",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			config := testConfig(testhandler.New(t))
+			tc.configure(config)
+			m := &MySQL{config: config}
+
+			err := m.Setup(t.Context())
+			t.Cleanup(func() { _ = m.Close() })
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantCDC, m.CDCSupported())
+			require.Equal(t, tc.wantWaitTime, m.cdcConfig.InitialWaitTime)
+			_, offset := time.Date(2024, 1, 1, 0, 0, 0, 0, m.effectiveTZ).Zone()
+			require.Equal(t, tc.wantZoneOffset, offset)
+			var tlsVersion string
+			require.NoError(t, m.client.QueryRowContext(t.Context(), "SELECT VARIABLE_VALUE FROM performance_schema.session_status WHERE VARIABLE_NAME = 'Ssl_version'").Scan(&tlsVersion))
+			require.Equal(t, tc.wantTLS, tlsVersion != "", "the connection's TLS version is %q", tlsVersion)
 		})
 	}
 }

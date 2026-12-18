@@ -10,6 +10,7 @@ import (
 
 	"github.com/datazip-inc/olake/utils"
 	"github.com/datazip-inc/olake/utils/errs"
+	"github.com/datazip-inc/olake/utils/logger"
 )
 
 // Config represents the configuration for connecting to a MySQL database
@@ -76,6 +77,23 @@ func (c *Config) URI() (string, error) {
 			cfg.Params = make(map[string]string)
 		}
 		maps.Copy(cfg.Params, c.JDBCURLParams)
+	}
+
+	if utils.IsFixedTimeSupported() {
+		// A UTC session renders TIMESTAMP as its stored instant. A user time_zone would shift it, and loc would
+		// make the driver read and bind time values in another zone, so both are dropped. DATE and DATETIME
+		// carry no zone, so neither changes them. MySQL variable names ignore case, so every spelling is dropped:
+		// the driver sends any other key as a session variable, and a TIME_ZONE key could be set after the UTC one.
+		for param := range cfg.Params {
+			if strings.EqualFold(param, "time_zone") || strings.EqualFold(param, "loc") {
+				logger.Warnf("ignoring jdbc_url_params.%s: from state version 10 OLake reads TIMESTAMP in a UTC session", param)
+				delete(cfg.Params, param)
+			}
+		}
+		if cfg.Params == nil {
+			cfg.Params = make(map[string]string)
+		}
+		cfg.Params["time_zone"] = "'+00:00'"
 	}
 
 	return cfg.FormatDSN(), nil

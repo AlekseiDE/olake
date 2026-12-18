@@ -2,6 +2,8 @@ package parser
 
 import (
 	"context"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +12,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// errWriterClosed is what a record callback returns when the destination stops taking records.
+var errWriterClosed = errors.New("writer closed")
 
 func TestInferColumnType_TimestampDetection(t *testing.T) {
 	tests := []struct {
@@ -156,10 +161,11 @@ func TestConvertValue_Int32Int64(t *testing.T) {
 				assert.NoError(t, err, tt.description)
 				assert.Equal(t, tt.expected, result, tt.description)
 				// Verify the actual type
-				if tt.fieldType == types.Int32 {
+				switch tt.fieldType {
+				case types.Int32:
 					_, ok := result.(int32)
 					assert.True(t, ok, "Result should be int32 type")
-				} else if tt.fieldType == types.Int64 {
+				case types.Int64:
 					_, ok := result.(int64)
 					assert.True(t, ok, "Result should be int64 type")
 				}
@@ -211,11 +217,12 @@ func TestConvertValue_Float32Float64(t *testing.T) {
 			} else {
 				assert.NoError(t, err, tt.description)
 				// Use approximate comparison for floats
-				if tt.fieldType == types.Float32 {
+				switch tt.fieldType {
+				case types.Float32:
 					assert.InDelta(t, tt.expected.(float32), result.(float32), 0.0001, tt.description)
 					_, ok := result.(float32)
 					assert.True(t, ok, "Result should be float32 type")
-				} else if tt.fieldType == types.Float64 {
+				case types.Float64:
 					assert.InDelta(t, tt.expected.(float64), result.(float64), 0.0000001, tt.description)
 					_, ok := result.(float64)
 					assert.True(t, ok, "Result should be float64 type")
@@ -470,4 +477,255 @@ func TestCSVParser_StreamRecords_ColumnMissingFromSchema(t *testing.T) {
 	assert.Nil(t, records[1]["amount"], "empty numeric unknown cell is null")
 	assert.Nil(t, records[1]["active"], "empty boolean unknown cell is null")
 	assert.Nil(t, records[1]["created"], "empty timestamp unknown cell is null")
+}
+
+func TestCSVParserInferSchema(t *testing.T) {
+	testCases := []struct {
+		name    string
+		config  CSVConfig
+		input   string
+		want    map[string]types.DataType
+		wantErr string
+	}{
+		{
+			name:   "the header names the columns and the sampled rows type them",
+			config: CSVConfig{Delimiter: ",", HasHeader: true},
+			input:  "id,name,active\n1,Alice,true\n2,Bob,false\n",
+			want:   map[string]types.DataType{"id": types.Float64, "name": types.String, "active": types.Bool},
+		},
+		{
+			name:   "skip_rows drops the rows above the header",
+			config: CSVConfig{Delimiter: ",", HasHeader: true, SkipRows: 1},
+			input:  "exported,2024-06-15\nid,name\n1,Alice\n",
+			want:   map[string]types.DataType{"id": types.Float64, "name": types.String},
+		},
+		{
+			name:    "skip_rows beyond the end of the file fails",
+			config:  CSVConfig{Delimiter: ",", HasHeader: true, SkipRows: 2},
+			input:   "id,name\n",
+			wantErr: "failed to skip row 1",
+		},
+		{
+			name:    "a file with no header row fails",
+			config:  CSVConfig{Delimiter: ",", HasHeader: true},
+			input:   "",
+			wantErr: "failed to read CSV headers",
+		},
+		{
+			name:   "without a header the columns are named by position",
+			config: CSVConfig{Delimiter: ",", HasHeader: false},
+			input:  "1,Alice\n2,Bob\n",
+			want:   map[string]types.DataType{"column_0": types.Float64, "column_1": types.String},
+		},
+		{
+			name:    "without a header an empty file fails",
+			config:  CSVConfig{Delimiter: ",", HasHeader: false},
+			input:   "",
+			wantErr: "failed to read first CSV row",
+		},
+		{
+			name:   "a header with no rows below it types every column as string",
+			config: CSVConfig{Delimiter: ",", HasHeader: true},
+			input:  "id,name\n",
+			want:   map[string]types.DataType{"id": types.String, "name": types.String},
+		},
+		{
+			name:   "a column whose samples are all empty or null is a string",
+			config: CSVConfig{Delimiter: ",", HasHeader: true},
+			input:  "id,note\n1,\n2,NULL\n",
+			want:   map[string]types.DataType{"id": types.Float64, "note": types.String},
+		},
+		{
+			name:   "an empty sample does not hide a timestamp column's precision",
+			config: CSVConfig{Delimiter: ",", HasHeader: true},
+			input:  "id,created\n1,\n2,2024-01-15 10:30:45.123\n",
+			want:   map[string]types.DataType{"id": types.Float64, "created": types.TimestampMilli},
+		},
+		{
+			name:   "sampling stops at a row whose field count differs from the header",
+			config: CSVConfig{Delimiter: ",", HasHeader: true},
+			input:  "id,flag\n1,true\n2\nx,maybe\n",
+			want:   map[string]types.DataType{"id": types.Float64, "flag": types.Bool},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := types.NewStream("csv", "csv", nil)
+			_, err := NewCSVParser(tc.config, stream).InferSchema(context.Background(), strings.NewReader(tc.input))
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.True(t, IsDecodeFailure(err), "a decode error must carry the decode marker")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, columnTypes(t, stream))
+		})
+	}
+}
+
+func TestCSVParserStreamRecords(t *testing.T) {
+	testCases := []struct {
+		name        string
+		config      CSVConfig
+		schema      map[string]types.DataType
+		input       string
+		canceled    bool
+		callbackErr error
+		want        []map[string]any
+		wantErr     string
+	}{
+		{
+			name:   "the header keys each record and every cell takes its column's type",
+			config: CSVConfig{Delimiter: ",", HasHeader: true},
+			schema: map[string]types.DataType{"id": types.Int64, "name": types.String, "active": types.Bool, "score": types.Float64},
+			input:  "id,name,active,score\n1,Alice,true,9.5\n2,Bob,false,7\n",
+			want: []map[string]any{
+				{"id": int64(1), "name": "Alice", "active": true, "score": 9.5},
+				{"id": int64(2), "name": "Bob", "active": false, "score": float64(7)},
+			},
+		},
+		{
+			name:   "skip_rows drops the rows above the header",
+			config: CSVConfig{Delimiter: ",", HasHeader: true, SkipRows: 1},
+			schema: map[string]types.DataType{"id": types.Int64, "name": types.String},
+			input:  "exported,2024-06-15\nid,name\n1,Alice\n",
+			want:   []map[string]any{{"id": int64(1), "name": "Alice"}},
+		},
+		{
+			name:    "skip_rows beyond the end of the file fails",
+			config:  CSVConfig{Delimiter: ",", HasHeader: true, SkipRows: 2},
+			input:   "id,name\n",
+			wantErr: "failed to skip row 1",
+		},
+		{
+			name:    "a file with no header row fails",
+			config:  CSVConfig{Delimiter: ",", HasHeader: true},
+			input:   "",
+			wantErr: "failed to read CSV headers",
+		},
+		{
+			name:   "without a header the first row is a record and the columns are named by position",
+			config: CSVConfig{Delimiter: ",", HasHeader: false},
+			schema: map[string]types.DataType{"column_0": types.Int64, "column_1": types.String},
+			input:  "1,\n2,Bob\n",
+			want: []map[string]any{
+				{"column_0": int64(1), "column_1": nil},
+				{"column_0": int64(2), "column_1": "Bob"},
+			},
+		},
+		{
+			name:    "without a header an empty file fails",
+			config:  CSVConfig{Delimiter: ",", HasHeader: false},
+			input:   "",
+			wantErr: "failed to read first row",
+		},
+		{
+			name:    "without a header a first-row cell that does not fit its column type fails",
+			config:  CSVConfig{Delimiter: ",", HasHeader: false},
+			schema:  map[string]types.DataType{"column_0": types.Int64},
+			input:   "abc\n",
+			wantErr: "failed to convert value for field column_0",
+		},
+		{
+			name:        "without a header a callback error on the first row stops the stream",
+			config:      CSVConfig{Delimiter: ",", HasHeader: false},
+			input:       "1\n2\n",
+			callbackErr: errWriterClosed,
+			wantErr:     "failed to process first record: writer closed",
+		},
+		{
+			name:     "a canceled context stops the stream before any row",
+			config:   CSVConfig{Delimiter: ",", HasHeader: true},
+			input:    "id\n1\n",
+			canceled: true,
+			wantErr:  context.Canceled.Error(),
+		},
+		{
+			name:   "a row whose field count differs from the header is skipped",
+			config: CSVConfig{Delimiter: ",", HasHeader: true},
+			schema: map[string]types.DataType{"id": types.Int64, "name": types.String},
+			input:  "id,name\n1,Alice\n2\n3,Carol\n",
+			want: []map[string]any{
+				{"id": int64(1), "name": "Alice"},
+				{"id": int64(3), "name": "Carol"},
+			},
+		},
+		{
+			name:        "a callback error stops the stream",
+			config:      CSVConfig{Delimiter: ",", HasHeader: true},
+			input:       "id\n1\n",
+			callbackErr: errWriterClosed,
+			wantErr:     "failed to process record: writer closed",
+		},
+		{
+			name:    "a float32 cell that is not a number fails the stream",
+			config:  CSVConfig{Delimiter: ",", HasHeader: true},
+			schema:  map[string]types.DataType{"ratio": types.Float32},
+			input:   "ratio\nabc\n",
+			wantErr: "failed to convert value for field ratio in row 0",
+		},
+		{
+			name:    "a bool cell that is not a boolean fails the stream",
+			config:  CSVConfig{Delimiter: ",", HasHeader: true},
+			schema:  map[string]types.DataType{"ok": types.Bool},
+			input:   "ok\nmaybe\n",
+			wantErr: "failed to convert value for field ok in row 0",
+		},
+		{
+			name:   "NaN and infinite floats are written as null",
+			config: CSVConfig{Delimiter: ",", HasHeader: true},
+			schema: map[string]types.DataType{"f32": types.Float32, "f64": types.Float64},
+			input:  "f32,f64\nNaN,+Inf\n",
+			want:   []map[string]any{{"f32": nil, "f64": nil}},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := types.NewStream("csv", "csv", nil)
+			for column, dataType := range tc.schema {
+				stream.UpsertField(column, dataType, true, false)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+			records, err := streamedRecords(ctx, NewCSVParser(tc.config, stream), strings.NewReader(tc.input), tc.callbackErr)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.True(t, IsDecodeFailure(err), "a decode error must carry the decode marker")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.want, records)
+		})
+	}
+}
+
+// columnTypes reads back every column the stream's schema holds, with its type.
+func columnTypes(t *testing.T, stream *types.Stream) map[string]types.DataType {
+	t.Helper()
+	columns := map[string]types.DataType{}
+	for _, column := range stream.Schema.ColumnNames() {
+		dataType, err := stream.Schema.GetType(column)
+		require.NoError(t, err)
+		columns[column] = dataType
+	}
+	return columns
+}
+
+// streamedRecords returns the records StreamRecords handed to its callback. A non-nil
+// callbackErr is what the callback returns for every record, standing in for a failing writer.
+func streamedRecords(ctx context.Context, p Parser, reader io.Reader, callbackErr error) ([]map[string]any, error) {
+	var records []map[string]any
+	err := p.StreamRecords(ctx, reader, func(_ context.Context, record map[string]any) error {
+		if callbackErr != nil {
+			return callbackErr
+		}
+		records = append(records, record)
+		return nil
+	})
+	return records, err
 }

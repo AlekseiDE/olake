@@ -1,7 +1,10 @@
 package constants
 
 import (
+	"cmp"
 	"fmt"
+	"os"
+	"strconv"
 	"time"
 )
 
@@ -46,11 +49,14 @@ const (
 	UpdateMethodCDC        = "CDC"
 	UpdateMethodStandalone = "Standalone"
 	// DestinationDatabasePrefix is used as prefix for destination database name
-	DestinationDatabasePrefix = "DESTINATION_DATABASE_PREFIX"
-	// EffectiveParquetSize is the effective size in bytes considering 256mb targeted parquet size, compression ratio as 8
-	EffectiveParquetSize        = int64(256) * 1024 * 1024 * int64(8)
+	DestinationDatabasePrefix   = "DESTINATION_DATABASE_PREFIX"
 	DB2StateTimestampFormat     = "2006-01-02 15:04:05.000000"
 	DefaultStateTimestampFormat = "2006-01-02T15:04:05.000000000Z"
+	// StateDateFormat and StateDateTimeFormat write date and wall-clock (no zone) values into state cursors
+	// and, with normalization off, into the data column. Both are stored formats: do not change them.
+	StateDateFormat = "2006-01-02"
+	// StateDateTimeFormat keeps up to 9 fraction digits, dropping trailing zeros
+	StateDateTimeFormat = "2006-01-02T15:04:05.999999999"
 	// DistributionLower and DistributionUpper define the acceptable range
 	// of the distribution factor for validating evenly distributed numeric PKs.
 	DistributionLower = 0.05
@@ -73,8 +79,15 @@ const (
 	// CdcTimestamp is the column name olake writes the CDC event timestamp into.
 	CdcTimestamp = "_cdc_timestamp"
 
-	// MaxDestinationBatchBytes is the maximum source bytes held in a writer thread buffer before flush.
-	MaxDestinationBatchBytes = int64(1) * 1024 * 1024 * 1024 // 1 GB
+	// The memory benchmark tests set these, in MB, to run a miniature sync; unset, each size keeps its default.
+	EffectiveParquetSizeTestEnv       = "OLAKE_TEST_EFFECTIVE_PARQUET_SIZE_MB"
+	MaxDestinationBatchTestEnv        = "OLAKE_TEST_MAX_DESTINATION_BATCH_MB"
+	ArrowDataFileSizeTestEnv          = "OLAKE_TEST_ARROW_DATA_FILE_SIZE_MB"
+	ArrowDeleteFileSizeTestEnv        = "OLAKE_TEST_ARROW_DELETE_FILE_SIZE_MB"
+	UnavailableValuesCacheSizeTestEnv = "OLAKE_TEST_UNAVAILABLE_VALUES_CACHE_MB"
+
+	// The integration tests set this, in seconds, to retry fast; unset, the first retry waits DefaultRetryTimeout.
+	RetryWaitTestEnv = "OLAKE_TEST_RETRY_WAIT_SECONDS"
 
 	// Index store constants
 	IndexDBDir                = "OLAKE_INDEX_DB_DIR"
@@ -88,6 +101,29 @@ const (
 	// UnavailableValue is written for a column the source could not send
 	// (Postgres unchanged TOAST when the replica identity is not FULL).
 	UnavailableValue = "__olake_unavailable_value__"
+)
+
+// intFromEnv is the positive integer the env var sets, or 0 when it sets none.
+func intFromEnv(env string) int64 {
+	if value, err := strconv.ParseInt(os.Getenv(env), 10, 64); err == nil && value > 0 {
+		return value
+	}
+	return 0
+}
+
+// SizeFromEnv is the size in MB the env var sets, in bytes, or defaultBytes when it is not a positive integer.
+func SizeFromEnv(env string, defaultBytes int64) int64 {
+	return cmp.Or(intFromEnv(env)*1024*1024, defaultBytes)
+}
+
+var (
+	// EffectiveParquetSize is the effective size in bytes considering 256mb targeted parquet size, compression ratio as 8
+	EffectiveParquetSize = SizeFromEnv(EffectiveParquetSizeTestEnv, int64(256)*1024*1024*int64(8))
+	// MaxDestinationBatchBytes is the maximum source bytes held in a writer thread buffer before flush.
+	MaxDestinationBatchBytes = SizeFromEnv(MaxDestinationBatchTestEnv, int64(1)*1024*1024*1024) // 1 GB
+	// RetryWait is the wait before a sync's first retry: the whole seconds RetryWaitTestEnv sets, or
+	// DefaultRetryTimeout when it is not a positive integer.
+	RetryWait = cmp.Or(time.Duration(intFromEnv(RetryWaitTestEnv))*time.Second, DefaultRetryTimeout)
 )
 
 // DriverType identifies a source/destination driver.
@@ -126,6 +162,7 @@ var DriversRequiringIncrementalFormatter = []DriverType{Oracle, DB2, MSSQL}
 var RESTCatalogs = []string{
 	"rest",
 	"lakekeeper",
+	"seaweedfs",
 	"nessie",
 	"s3tables",
 	"unity",

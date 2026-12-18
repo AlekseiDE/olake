@@ -18,13 +18,29 @@ on:
       drivers-with-compatibility-tests:
         description: 'JSON array of drivers whose tests define a compatibility test and, on a PR, that exist at the base commit.'
         value: ${{ jobs.preflight.outputs.drivers-with-compatibility-tests }}
+      drivers-with-memory-tests:
+        description: 'JSON array of drivers whose tests define a memory test.'
+        value: ${{ jobs.preflight.outputs.drivers-with-memory-tests }}
       base-image-misses:
         description: 'JSON array of drivers whose base branch image is not in the registry yet; [] or empty means nothing to build.'
         value: ${{ jobs.preflight.outputs.base-image-misses }}
+      redundant:
+        description: 'true when a merge queue entry has the same tree as a PR head whose required checks passed, so every job can skip.'
+        value: ${{ jobs.gate.outputs.skip }}
 
 jobs:
+  gate:
+    if: github.event_name == 'merge_group'
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: read
+    uses: ./.github/workflows/queue-gate.yml
+
   preflight:
     name: Detect changes
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -35,6 +51,7 @@ jobs:
       drivers: ${{ steps.drivers.outputs.drivers }}
       sources: ${{ steps.sources.outputs.sources }}
       drivers-with-compatibility-tests: ${{ steps.compat.outputs.drivers }}
+      drivers-with-memory-tests: ${{ steps.memory.outputs.drivers }}
       jar-cached: ${{ steps.jar-cache.outputs.cache-hit }}
       go-cached: ${{ steps.go-cache.outputs.cache-hit }}
       go-checks-changed: ${{ steps.go-checks.outputs.changed }}
@@ -73,7 +90,7 @@ jobs:
         id: compat
         env:
           DRIVERS: ${{ steps.drivers.outputs.drivers }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           REQUIRED_DRIVERS: '["db2","kafka","mongodb","mssql","mysql","oracle","postgres","s3"]'
         run: |
           set -euo pipefail
@@ -90,6 +107,19 @@ jobs:
             echo "::error::$d is in REQUIRED_DRIVERS but missing from the compatibility matrix: tests/$d has no test for backwards compatibility"
           done
           [ -z "$missing" ]
+
+      - name: Resolve drivers with memory test
+        id: memory
+        env:
+          DRIVERS: ${{ steps.drivers.outputs.drivers }}
+        run: |
+          set -euo pipefail
+          drivers=$(for d in $(jq -r '.[]' <<<"$DRIVERS"); do
+            grep -qsE '^func Test[A-Za-z0-9_]*Memory\(' tests/"$d"/*_test.go || continue
+            echo "$d"
+          done | jq -Rsc 'split("\n") | map(select(length > 0))')
+          echo "drivers=$drivers" >> "$GITHUB_OUTPUT"
+          echo "Memory drivers: $drivers"
 
       - name: Detect go-check input changes
         id: go-checks
@@ -114,10 +144,10 @@ jobs:
 
       - name: Look up base branch images
         id: base-images
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
           DOCKER_CLI_EXPERIMENTAL: enabled
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           DRIVERS: ${{ steps.compat.outputs.drivers }}
         run: |
           set -euo pipefail
@@ -148,7 +178,7 @@ jobs:
   build-jar:
     name: Build Iceberg writer jar
     needs: preflight
-    if: needs.preflight.outputs.drivers != '[]' && needs.preflight.outputs.jar-cached != 'true'
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.drivers != '[]' && needs.preflight.outputs.jar-cached != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -173,7 +203,7 @@ jobs:
   apt-warm:
     name: Warm base docker layers
     needs: preflight
-    if: needs.preflight.outputs.drivers != '[]'
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.drivers != '[]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -192,7 +222,7 @@ jobs:
   go-cache:
     name: Go checks + cache
     needs: preflight
-    if: needs.preflight.outputs.drivers != '[]' && (needs.preflight.outputs.go-cached != 'true' || needs.preflight.outputs.go-checks-changed == 'true')
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.drivers != '[]' && (needs.preflight.outputs.go-cached != 'true' || needs.preflight.outputs.go-checks-changed == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

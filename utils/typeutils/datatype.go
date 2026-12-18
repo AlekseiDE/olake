@@ -44,6 +44,10 @@ func TypeFromValue(v interface{}) types.DataType {
 		}
 	case time.Time:
 		return detectTimestampPrecision(val)
+	case Date:
+		return types.Date
+	case DateTime:
+		return types.DateTime
 	case Decimal:
 		return val.Type()
 	case []any:
@@ -170,7 +174,7 @@ func MaximumOnDataType[T any](typ types.DataType, a, b T) (T, error) {
 			return a, fmt.Errorf("failed to reformat[%v] while comparing: %s", b, err)
 		}
 
-		if utils.MaxDate(adate, bdate) == adate {
+		if utils.MaxDate(adate, bdate).Equal(adate) {
 			return a, nil
 		}
 

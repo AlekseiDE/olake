@@ -150,10 +150,11 @@ var syncCmd = &cobra.Command{
 		}()
 
 		// start monitoring stats
-		logger.StatsLogger(cmd.Context(), func() (int64, int64, int64, int64) {
+		flushStats := logger.StatsLogger(cmd.Context(), func() (int64, int64, int64, int64) {
 			stats := pool.GetStats()
 			return stats.ThreadCount.Load(), stats.TotalRecordsToSync.Load(), stats.ReadCount.Load(), stats.BytesRead.Load()
 		})
+		defer flushStats()
 
 		// Setup State for Connector
 		connector.SetupState(state)
@@ -225,7 +226,7 @@ func classifyStreams(catalog *types.Catalog, streams []*types.Stream, state *typ
 			matchedSelected[elem.ID()] = struct{}{}
 		}
 		// Check if the stream is in the selectedStreamMap
-		if !(catalog.SelectedStreams == nil || selected) {
+		if catalog.SelectedStreams != nil && !selected {
 			logger.Debugf("Skipping stream %s.%s; not in selected streams.", elem.Namespace(), elem.Name())
 			return false
 		}

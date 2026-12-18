@@ -1,269 +1,163 @@
 package integration
 
 import (
-	"context"
-	"fmt"
-	"slices"
 	"testing"
 
 	"github.com/datazip-inc/olake/tests/testutils"
-	"github.com/datazip-inc/olake/tests/testutils/constants"
+	"github.com/datazip-inc/olake/tests/testutils/require"
 )
 
-// Test2PCIntegration runs the full Two-Phase Commit (2PC) failure-recovery integration test
-// suite against the driver image. It exercises CDC and incremental state-recovery scenarios
-// independently of the happy-path integration tests, allowing them to be scheduled and
-// reported separately.
-func (th *TestHandler) Test2PCIntegration(t *testing.T) {
-	ctx := t.Context()
-
-	currentTestTable := th.GetTableName()
-
+// Test2PCIntegration runs the Two-Phase Commit (2PC) failure-recovery suite against the driver image: each of the
+// driver's runs through TestCommonSync, on Iceberg only (a run must give no Parquet steps). Its incremental run sets
+// KeepIcebergTables: the recovery steps read the rows and the olake_2pc table property the earlier steps wrote. It
+// runs apart from the happy-path integration tests, so the two can be scheduled and reported separately.
+func (th *TestHandler) Test2PCIntegration(t *testing.T, runs []SyncRun) {
 	t.Run("Sync", func(t *testing.T) {
-		th.ExecuteQuery(ctx, t, th.TestConfig, "drop")
-		th.ExecuteQuery(ctx, t, th.TestConfig, "create")
-		th.ExecuteQuery(ctx, t, th.TestConfig, "clean")
-		th.ExecuteQuery(ctx, t, th.TestConfig, "add")
-
-		if err := th.IsolateDestinationDB(); err != nil {
-			t.Fatalf("failed to isolate the destination database in the catalog: %s", err)
+		for _, run := range runs {
+			require.Empty(t, run.Parquet, "the 2PC suite runs on Iceberg only, but its %s run gives Parquet steps", run.Mode)
 		}
-		if err := testutils.UpdateSelectedStreams(th.TestConfig, th.Namespace, th.PartitionRegex, th.FilterConfig, []string{currentTestTable}, []string{th.ColumnToExclude}); err != nil {
-			t.Fatalf("failed to enable normalization and partition regex in the catalog: %s", err)
-		}
-		t.Logf("Enabled normalization and added partition regex in %s", th.Catalog())
-
-		writerTypes := []struct {
-			name     string
-			useArrow bool
-		}{
-			{"Legacy", false},
-			{"Arrow", true},
-		}
-
-		if !slices.Contains(constants.SkipCDCDrivers, constants.DriverType(th.TestConfig.Driver)) {
-			for _, wt := range writerTypes {
-				t.Run(fmt.Sprintf("Iceberg (%s) 2PC CDC Recovery tests", wt.name), func(t *testing.T) {
-					if err := th.IcebergWriter(ctx, t, currentTestTable, wt.useArrow, th.Iceberg2PCCDCRecovery); err != nil {
-						t.Fatalf("Iceberg (%s) 2PC CDC Recovery tests failed: %v", wt.name, err)
-					}
-				})
-			}
-		}
-
-		if th.TestConfig.Driver != string(constants.Kafka) {
-			for _, wt := range writerTypes {
-				t.Run(fmt.Sprintf("Iceberg (%s) 2PC Incremental Recovery tests", wt.name), func(t *testing.T) {
-					if err := th.IcebergWriter(ctx, t, currentTestTable, wt.useArrow, th.Iceberg2PCIncrementalRecovery); err != nil {
-						t.Fatalf("Iceberg (%s) 2PC Incremental Recovery tests failed: %v", wt.name, err)
-					}
-				})
-			}
-		}
+		th.TestCommonSync(t, runs)
 
 		if testutils.KeepTestData() {
-			t.Logf("keeping %s 2PC sync test data (%s) is set", th.TestConfig.Driver, testutils.KeepTestDataEnvVar)
+			t.Logf("keeping %s 2PC sync test data (%s) is set", th.Driver, testutils.KeepTestDataEnvVar)
 			return
 		}
-		th.TestConfig.ExecuteQuery(ctx, t, th.TestConfig, "drop")
-		t.Logf("%s 2PC sync test cleanup", th.TestConfig.Driver)
+		th.ExecuteQuery(t.Context(), t, th.TestConfig, "drop")
+		t.Logf("%s 2PC sync test cleanup", th.Driver)
 	})
 }
 
-// Iceberg2PCCDCRecovery tests 2PC (Two-Phase Commit) failure recovery for CDC mode using
-// the Iceberg destination. It simulates a state-save failure mid-sync: saves a pre-insert
-// checkpoint, performs a CDC insert, then restores to the checkpoint and inserts a second
-// record (insert_2pc) to verify the driver correctly recovers without duplicating rows.
-func (th *TestHandler) Iceberg2PCCDCRecovery(
-	ctx context.Context,
-	t *testing.T,
-	testTable string,
-) error {
-	t.Log("Starting Iceberg 2PC CDC Recovery tests")
-
-	th.resetTable(ctx, t)
-
-	// Drop the Iceberg table before the first sync, so stale rows and the olake_2pc table property
-	// left by a previous run can't leak into this run's recovery timeline.
-	testutils.DropIcebergTable(t, testTable, th.TestConfig.DestinationDB)
-
-	twoPCCDCTestCases := []syncTestCase{
-		{
-			name:                     testutils.Ternary(th.TestConfig.Driver == string(constants.Kafka), "CDC - initial load", "Full-Refresh").(string),
-			operation:                "",
-			useState:                 false,
-			opSymbol:                 testutils.Ternary(th.TestConfig.Driver == string(constants.Kafka), "c", "r").(string),
-			expected:                 th.ExpectedData,
-			verifyNoDuplicates:       true,
-			expectedRowCountByOpType: 5,
-		},
-		{
-			name:                     "CDC - insert",
-			operation:                testutils.Ternary(th.TestConfig.Driver == string(constants.Kafka), "add", "insert").(string),
-			useState:                 true,
-			opSymbol:                 "c",
-			expected:                 th.ExpectedData,
-			preSetup:                 testutils.Ternary(th.TestConfig.Driver == string(constants.Kafka), []func(*testutils.TestConfig) error{}, []func(*testutils.TestConfig) error{testutils.SaveStateFile}).([]func(*testutils.TestConfig) error),
-			verifyNoDuplicates:       th.TestConfig.Driver == string(constants.Kafka),
-			expectedRowCountByOpType: 10,
-		},
-		{
-			// Simulate 2PC failure: restore state to pre-insert checkpoint, insert a
-			// second record, run sync. The driver recovers: it advances state to the
-			// committed metadata LSN by making a bounded sync.
-			// expectedRowCountByOpType=1 because no new data lands in Iceberg here,
-			// as it just recovers the sync from state -> metadata LSN.
-			name:                     "CDC - Recovery Sync",
-			operation:                "insert_2pc",
-			useState:                 true,
-			opSymbol:                 "c",
-			expected:                 th.ExpectedData,
-			verifyNoDuplicates:       true,
-			expectedRowCountByOpType: int64(testutils.Ternary(th.TestConfig.Driver == string(constants.Kafka), 11, 1).(int)),
-			preSetup:                 testutils.Ternary(th.TestConfig.Driver == string(constants.Kafka), []func(*testutils.TestConfig) error{}, []func(*testutils.TestConfig) error{testutils.RestoreStateFile}).([]func(*testutils.TestConfig) error),
-		},
-		{
-			// After the recovery sync advanced state to the committed metadata LSN,
-			// a normal sync should see both the original insert and insert_2pc rows.
-			name:                     "CDC - Post Recovery Sync",
-			useState:                 true,
-			opSymbol:                 "c",
-			expected:                 th.ExpectedData,
-			verifyNoDuplicates:       true,
-			expectedRowCountByOpType: int64(testutils.Ternary(th.TestConfig.Driver == string(constants.Kafka), 12, 2).(int)),
-		},
-	}
-
-	for _, tc := range twoPCCDCTestCases {
-		if passed := t.Run(tc.name, func(t *testing.T) {
-			for _, preSetup := range tc.preSetup {
-				if err := preSetup(th.TestConfig); err != nil {
-					t.Fatalf("%s pre-sync setup failed: %v", tc.name, err)
-				}
-			}
-
-			if err := th.runSyncAndVerify(
-				ctx, t, testTable, tc.useState, "iceberg",
-				tc.operation, tc.opSymbol, tc.expected,
-				tc.name != "Full-Refresh",
-			); err != nil {
-				t.Fatalf("%s test failed: %v", tc.name, err)
-			}
-
-			if tc.verifyNoDuplicates {
-				VerifyIcebergNoDuplicates(ctx, t, testTable, th.TestConfig.DestinationDB, tc.opSymbol, tc.expectedRowCountByOpType)
-			}
-		}); !passed {
-			t.Logf("stopping this scenario after %q failed; the remaining cases depend on the state it did not write", tc.name)
-			break
-		}
-	}
-
-	t.Log("Iceberg 2PC CDC Recovery tests completed successfully")
-	testutils.DropIcebergTable(t, testTable, th.TestConfig.DestinationDB)
-	t.Logf("Dropped Iceberg table after 2PC CDC tests: %s", testTable)
-	return nil
+// TwoPCCDCSteps are the 2PC CDC steps of a database driver. They simulate a state-save failure mid-sync: save a
+// checkpoint before the CDC insert, run it, then restore the checkpoint and insert a second row (insert_2pc), so
+// the driver must recover without duplicating rows. The recovery sync advances the state to the committed metadata
+// LSN with a bounded sync and lands no new row; the sync after it sees the original insert and the insert_2pc rows.
+func (th *TestHandler) TwoPCCDCSteps() []SyncStep {
+	return th.twoPCSteps("c", twoPCStepNames{
+		Insert:       "CDC - insert",
+		Recovery:     "CDC - Recovery Sync",
+		PostRecovery: "CDC - Post Recovery Sync",
+	})
 }
 
-// Iceberg2PCIncrementalRecovery tests 2PC (Two-Phase Commit) failure recovery for
-// incremental mode using the Iceberg destination. It simulates a state-save failure after
-// the cursor advances: saves a pre-insert checkpoint, performs an incremental insert, then
-// restores to the checkpoint and inserts a second record (insert_2pc) to verify that the
-// cursor re-reads the overlapping range, deduplicates the original insert via MERGE INTO,
-// and correctly surfaces only the net-new insert_2pc row.
-func (th *TestHandler) Iceberg2PCIncrementalRecovery(
-	ctx context.Context,
-	t *testing.T,
-	testTable string,
-) error {
-	t.Log("Starting Iceberg 2PC Incremental Recovery tests")
+// TwoPCIncrementalSteps are the 2PC incremental steps. They simulate a state-save failure after the cursor
+// advances: save a checkpoint before the incremental insert, run it, then restore the checkpoint and insert a
+// second row (insert_2pc). The cursor must re-read the overlapping range, deduplicate the original insert via
+// MERGE INTO, and surface only the net-new insert_2pc row; the sync after it sees both rows. The run keeps its
+// Iceberg tables between the steps (KeepIcebergTables).
+func (th *TestHandler) TwoPCIncrementalSteps() []SyncStep {
+	return th.twoPCSteps("u", twoPCStepNames{
+		Insert:       "Incremental - insert",
+		Recovery:     "Incremental - State Save Failure Sync",
+		PostRecovery: "Incremental - Post Recovery Sync",
+	})
+}
 
-	th.resetTable(ctx, t)
+// twoPCStepNames are the names of the steps a database driver's 2PC run has after its full load.
+type twoPCStepNames struct {
+	Insert       string
+	Recovery     string
+	PostRecovery string
+}
 
-	// Drop the Iceberg table before the first sync, so stale rows and the olake_2pc table
-	// property left by a previous run can't leak into this run's recovery timeline.
-	testutils.DropIcebergTable(t, testTable, th.TestConfig.DestinationDB)
-
-	// Patch the catalog: set sync_mode = incremental, cursor_field
-	if err := updateStreamConfig(th.TestConfig, th.TestConfig.Namespace, testTable, "incremental", th.TestConfig.CursorField); err != nil {
-		return fmt.Errorf("failed to patch the catalog for incremental: %s", err)
+// twoPCSteps are the 2PC steps of a database driver in one mode: the full load, the insert a state checkpoint is
+// saved before, the recovery sync after that checkpoint is restored and insert_2pc ran, and the sync after the
+// recovery. opSymbol is the op type the syncs after the full load write: "c" in CDC, "u" in incremental.
+func (th *TestHandler) twoPCSteps(opSymbol string, names twoPCStepNames) []SyncStep {
+	// The table is never dropped between the steps, so each step expects the rows of its op type the earlier steps
+	// wrote, together with the rows the sync after its operation writes.
+	inserted := th.ExpectedRowsForOperation("insert")
+	recovered := addRows(inserted, th.ExpectedRowsForOperation("insert_2pc"))
+	postRecovery := addRows(recovered, th.ExpectedRowsForOperation("post_recovery"))
+	return []SyncStep{
+		{
+			Name:               "Full-Refresh",
+			Operation:          "",
+			UseState:           false,
+			OpSymbol:           "r",
+			Expected:           th.ExpectedRowsForOperation("add"),
+			VerifyNoDuplicates: true,
+			ExpectedRowCount:   5,
+		},
+		{
+			Name:      names.Insert,
+			Operation: "insert",
+			UseState:  true,
+			OpSymbol:  opSymbol,
+			Expected:  inserted,
+			PreSetup:  []func(*testutils.TestConfig) error{testutils.SaveStateFile},
+		},
+		{
+			// Simulate the 2PC failure: restore the state to the checkpoint saved before the insert, insert a second
+			// record, run sync. ExpectedRowCount is 1: the recovery lands only what the restored state did not cover.
+			Name:               names.Recovery,
+			Operation:          "insert_2pc",
+			UseState:           true,
+			OpSymbol:           opSymbol,
+			Expected:           recovered,
+			PreSetup:           []func(*testutils.TestConfig) error{testutils.RestoreStateFile},
+			VerifyNoDuplicates: true,
+			ExpectedRowCount:   1,
+		},
+		{
+			// The state is consistent again: a normal sync sees the insert row and the insert_2pc row, 2 distinct
+			// records by _olake_id.
+			Name:               names.PostRecovery,
+			Operation:          "post_recovery",
+			UseState:           true,
+			OpSymbol:           opSymbol,
+			Expected:           postRecovery,
+			VerifyNoDuplicates: true,
+			ExpectedRowCount:   2,
+		},
 	}
+}
 
-	twoPCIncrementalTestCases := []syncTestCase{
+// KafkaTwoPCSteps are Kafka's 2PC steps: the initial load, a second batch of messages, a recovery sync after
+// insert_2pc, and a sync after the recovery. Kafka keeps no state checkpoint to restore, so each step checks the
+// count of distinct rows the topic has reached.
+func (th *TestHandler) KafkaTwoPCSteps() []SyncStep {
+	// Kafka's first read and its inserts are all 'c', and the table is never dropped between the steps, so each step
+	// expects every row the earlier steps wrote, together with the rows the sync after its operation writes.
+	seeded := th.ExpectedRowsForOperation("add")
+	inserted := addRows(seeded, th.ExpectedRowsForOperation("insert"))
+	recovered := addRows(inserted, th.ExpectedRowsForOperation("insert_2pc"))
+	postRecovery := addRows(recovered, th.ExpectedRowsForOperation("post_recovery"))
+	return []SyncStep{
 		{
-			name:                     "Full-Refresh",
-			operation:                "",
-			useState:                 false,
-			opSymbol:                 "r",
-			expected:                 th.ExpectedData,
-			verifyNoDuplicates:       true,
-			expectedRowCountByOpType: 5,
+			Name:               "CDC - initial load",
+			Operation:          "",
+			UseState:           false,
+			OpSymbol:           "c",
+			Expected:           seeded,
+			VerifyNoDuplicates: true,
+			ExpectedRowCount:   5,
 		},
 		{
-			name:      "Incremental - insert",
-			operation: "insert",
-			useState:  true,
-			opSymbol:  "u",
-			expected:  th.ExpectedData,
-			preSetup: []func(*testutils.TestConfig) error{
-				testutils.SaveStateFile,
-			},
+			Name:               "CDC - insert",
+			Operation:          "insert",
+			UseState:           true,
+			OpSymbol:           "c",
+			Expected:           inserted,
+			VerifyNoDuplicates: true,
+			ExpectedRowCount:   10,
 		},
 		{
-			// Simulate 2PC failure: restore cursor to pre-insert checkpoint, insert a
-			// second record, run sync. The cursor re-reads the range and deduplicates
-			// the original insert via MERGE INTO; insert_2pc is net-new.
-			// expectedRowCountByOpType=1: only insert_2pc is visible (original deduplicated).
-			name:                     "Incremental - State Save Failure Sync",
-			operation:                "insert_2pc",
-			useState:                 true,
-			opSymbol:                 "u",
-			expected:                 th.ExpectedData,
-			verifyNoDuplicates:       true,
-			expectedRowCountByOpType: 1,
-			preSetup: []func(*testutils.TestConfig) error{
-				testutils.RestoreStateFile,
-			},
+			Name:               "CDC - Recovery Sync",
+			Operation:          "insert_2pc",
+			UseState:           true,
+			OpSymbol:           "c",
+			Expected:           recovered,
+			VerifyNoDuplicates: true,
+			ExpectedRowCount:   11,
 		},
 		{
-			// After recovery, state is now consistent. A normal sync should see both
-			// the original insert row and insert_2pc row — 2 distinct records total.
-			name:                     "Incremental - Post Recovery Sync",
-			useState:                 true,
-			opSymbol:                 "u",
-			expected:                 th.ExpectedData,
-			verifyNoDuplicates:       true,
-			expectedRowCountByOpType: 2, // insert row + insert_2pc row, both unique by _olake_id
+			Name:               "CDC - Post Recovery Sync",
+			Operation:          "post_recovery",
+			UseState:           true,
+			OpSymbol:           "c",
+			Expected:           postRecovery,
+			VerifyNoDuplicates: true,
+			ExpectedRowCount:   12,
 		},
 	}
-
-	for _, tc := range twoPCIncrementalTestCases {
-		if passed := t.Run(tc.name, func(t *testing.T) {
-			for _, preSetup := range tc.preSetup {
-				if err := preSetup(th.TestConfig); err != nil {
-					t.Fatalf("%s pre-sync setup failed: %v", tc.name, err)
-				}
-			}
-
-			if err := th.runSyncAndVerify(
-				ctx, t, testTable, tc.useState, "iceberg",
-				tc.operation, tc.opSymbol, tc.expected,
-				false,
-			); err != nil {
-				t.Fatalf("Incremental 2PC test %s failed: %v", tc.name, err)
-			}
-
-			if tc.verifyNoDuplicates {
-				VerifyIcebergNoDuplicates(ctx, t, testTable, th.TestConfig.DestinationDB, tc.opSymbol, tc.expectedRowCountByOpType)
-			}
-		}); !passed {
-			t.Logf("stopping this scenario after %q failed; the remaining cases depend on the state it did not write", tc.name)
-			break
-		}
-	}
-
-	t.Log("Iceberg 2PC Incremental Recovery tests completed successfully")
-	testutils.DropIcebergTable(t, testTable, th.TestConfig.DestinationDB)
-	t.Logf("Dropped Iceberg table after 2PC Incremental tests: %s", testTable)
-	return nil
 }

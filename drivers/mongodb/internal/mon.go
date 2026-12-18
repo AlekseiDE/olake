@@ -83,7 +83,7 @@ const (
 	// _id above the int32 range, for example). _data stays under its own key as well, for versions
 	// that read only that.
 	// TODO: remove _data from the state file as well, the whole token under _resume_token holds it.
-	cdcResumeTokenField = "_resume_token" //nolint:gosec // false positive: a state key, not a credential
+	cdcResumeTokenField = "_resume_token"
 )
 
 type Mongo struct {
@@ -156,7 +156,8 @@ func (m *Mongo) Setup(ctx context.Context) error {
 	if tlsConfig != nil {
 		opts.SetTLSConfig(tlsConfig)
 	}
-	opts.SetCompressors([]string{"snappy"}) // using Snappy compression; read here https://en.wikipedia.org/wiki/Snappy_(compression)
+	applyDefaultCompressors(opts)
+	logger.Infof("MongoDB network compressors requested: %s", strings.Join(opts.Compressors, ","))
 	opts.SetRegistry(safeDecodeRegistry)
 	if m.sshDialer != nil {
 		opts.SetDialer(m.sshDialer)
@@ -186,6 +187,16 @@ func (m *Mongo) Setup(ctx context.Context) error {
 	defer cancel()
 
 	return m.client.Ping(pingCtx, options.Client().ReadPreference)
+}
+
+// applyDefaultCompressors keeps the network compressors the user chose with the "compressors"
+// connection string option in additional_params (for example "zstd,snappy"), which ApplyURI has
+// already parsed into opts. Only when the user chose none does it fall back to snappy.
+// The client and server pick the first compressor in this list that the server also supports.
+func applyDefaultCompressors(opts *options.ClientOptions) {
+	if len(opts.Compressors) == 0 {
+		opts.SetCompressors([]string{"snappy"})
+	}
 }
 
 // setupCDC evaluates the change-stream prerequisites and records whether CDC can run.

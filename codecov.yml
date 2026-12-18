@@ -1,0 +1,3 @@
+# generated protobuf code is not unit-tested; .github/scripts/test-unit.sh leaves it out of its table too
+ignore:
+  - "**/*.pb.go"

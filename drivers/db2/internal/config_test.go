@@ -2,10 +2,12 @@ package driver
 
 import (
 	"encoding/json"
+	"maps"
 	"strings"
 	"testing"
 
 	"github.com/datazip-inc/olake/utils"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestConfig_Validate(t *testing.T) {
@@ -136,6 +138,18 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expectErr: true,
 		},
+		{
+			name: "invalid config - ssl without a mode",
+			config: &Config{
+				Host:             "db2-host",
+				Port:             50000,
+				Database:         "testdb",
+				Username:         "db2inst1",
+				Password:         "secret1234",
+				SSLConfiguration: &utils.SSLConfig{},
+			},
+			expectErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -147,6 +161,74 @@ func TestConfig_Validate(t *testing.T) {
 			if !tt.expectErr && err != nil {
 				t.Errorf("Expected no error but got: %v", err)
 			}
+		})
+	}
+}
+
+func TestConfigBuildDSN(t *testing.T) {
+	base := Config{
+		Host:     "db2.internal",
+		Port:     50000,
+		Database: "TESTDB",
+		Username: "db2inst1",
+		Password: "secret1234",
+	}
+	baseKeywords := map[string]string{
+		"HOSTNAME": "db2.internal",
+		"PORT":     "50000",
+		"DATABASE": "TESTDB",
+		"UID":      "db2inst1",
+		"PWD":      "secret1234",
+	}
+
+	testCases := []struct {
+		name string
+		// configure turns the base config into the case's
+		configure func(config *Config)
+		// wantExtra holds the keywords the case adds to the base config's
+		wantExtra map[string]string
+	}{
+		{
+			name:      "the server, database and credentials become keywords",
+			configure: func(*Config) {},
+		},
+		{
+			name: "jdbc url params become keywords",
+			configure: func(config *Config) {
+				config.JDBCURLParams = map[string]string{"CurrentSchema": "SALES", "ConnectTimeout": "5"}
+			},
+			wantExtra: map[string]string{"CurrentSchema": "SALES", "ConnectTimeout": "5"},
+		},
+		{
+			name: "an ssl mode other than disable turns on SSL",
+			configure: func(config *Config) {
+				config.SSLConfiguration = &utils.SSLConfig{Mode: utils.SSLModeRequire}
+			},
+			wantExtra: map[string]string{"SECURITY": "SSL"},
+		},
+		{
+			name: "ssl disable keeps the connection plain",
+			configure: func(config *Config) {
+				config.SSLConfiguration = &utils.SSLConfig{Mode: utils.SSLModeDisable}
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			config := base
+			tc.configure(&config)
+
+			keywords := map[string]string{}
+			for _, pair := range strings.Split(config.BuildDSN(), ";") {
+				if keyword, value, found := strings.Cut(pair, "="); found {
+					keywords[keyword] = value
+				}
+			}
+
+			want := maps.Clone(baseKeywords)
+			maps.Copy(want, tc.wantExtra)
+			assert.Equal(t, want, keywords)
 		})
 	}
 }

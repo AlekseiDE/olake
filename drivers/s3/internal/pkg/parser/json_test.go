@@ -2,8 +2,11 @@ package parser
 
 import (
 	"context"
+	"errors"
+	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/datazip-inc/olake/types"
 	"github.com/stretchr/testify/assert"
@@ -231,4 +234,176 @@ func TestJSONParser_InferSchema_NullableFields(t *testing.T) {
 	nameType, err := result.Schema.GetType("name")
 	require.NoError(t, err)
 	assert.Equal(t, types.String, nameType, "name should be String")
+}
+
+func TestJSONParserInferSchema(t *testing.T) {
+	testCases := []struct {
+		name    string
+		reader  io.Reader
+		want    map[string]types.DataType
+		wantErr string
+	}{
+		{
+			name:   "a JSON array samples each element",
+			reader: strings.NewReader(`[{"id": 1, "name": "Alice"}, {"id": 2}]`),
+			want:   map[string]types.DataType{"id": types.Float64, "name": types.String},
+		},
+		{
+			name:    "a file that cannot be read fails",
+			reader:  iotest.ErrReader(errors.New("connection reset")),
+			wantErr: "failed to read JSON file: connection reset",
+		},
+		{
+			name:    "a blank file fails",
+			reader:  strings.NewReader(" \n\t "),
+			wantErr: "empty JSON file",
+		},
+		{
+			name:    "an empty array has no records",
+			reader:  strings.NewReader("[]"),
+			wantErr: "no records found in JSON file",
+		},
+		{
+			name:    "a file that is neither an object nor an array fails",
+			reader:  strings.NewReader(`"just text"`),
+			wantErr: "invalid JSON format",
+		},
+		{
+			name:    "an array whose first element is not an object fails",
+			reader:  strings.NewReader(`[1, {"id": 2}]`),
+			wantErr: "failed to decode JSON array element",
+		},
+		{
+			name:   "array sampling stops at the first element that is not an object",
+			reader: strings.NewReader(`[{"id": 1}, "skip", {"name": "Bob"}]`),
+			want:   map[string]types.DataType{"id": types.Float64},
+		},
+		{
+			name:   "JSONL sampling stops at the first malformed line",
+			reader: strings.NewReader("{\"id\": 1}\n{oops\n{\"name\": \"Bob\"}\n"),
+			want:   map[string]types.DataType{"id": types.Float64},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := types.NewStream("json", "json", nil)
+			_, err := NewJSONParser(JSONConfig{LineDelimited: true}, stream).InferSchema(context.Background(), tc.reader)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.True(t, IsDecodeFailure(err), "a decode error must carry the decode marker")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, columnTypes(t, stream))
+		})
+	}
+}
+
+func TestJSONParserStreamRecords(t *testing.T) {
+	testCases := []struct {
+		name        string
+		config      JSONConfig
+		input       string
+		canceled    bool
+		callbackErr error
+		want        []map[string]any
+		wantErr     string
+	}{
+		{
+			name:   "JSONL streams each line as a record",
+			config: JSONConfig{LineDelimited: true},
+			input:  "{\"id\": 1}\n{\"id\": 2, \"tags\": [\"a\"]}\n",
+			want: []map[string]any{
+				{"id": float64(1)},
+				{"id": float64(2), "tags": []any{"a"}},
+			},
+		},
+		{
+			name:   "a JSONL line that is not an object is skipped",
+			config: JSONConfig{LineDelimited: true},
+			input:  "{\"id\": 1}\n[1, 2]\n{\"id\": 2}\n",
+			want: []map[string]any{
+				{"id": float64(1)},
+				{"id": float64(2)},
+			},
+		},
+		{
+			name:     "a canceled context stops JSONL before any line",
+			config:   JSONConfig{LineDelimited: true},
+			input:    "{\"id\": 1}\n",
+			canceled: true,
+			wantErr:  context.Canceled.Error(),
+		},
+		{
+			name:        "a callback error stops JSONL",
+			config:      JSONConfig{LineDelimited: true},
+			input:       "{\"id\": 1}\n{\"id\": 2}\n",
+			callbackErr: errWriterClosed,
+			wantErr:     "failed to process record: writer closed",
+		},
+		{
+			name:   "a JSON array streams each element as a record",
+			config: JSONConfig{LineDelimited: false},
+			input:  `[{"id": 1}, {"id": 2, "name": "Bob"}]`,
+			want: []map[string]any{
+				{"id": float64(1)},
+				{"id": float64(2), "name": "Bob"},
+			},
+		},
+		{
+			name:   "an array element that is not an object is skipped",
+			config: JSONConfig{LineDelimited: false},
+			input:  `[{"id": 1}, "skip", {"id": 2}]`,
+			want: []map[string]any{
+				{"id": float64(1)},
+				{"id": float64(2)},
+			},
+		},
+		{
+			name:    "an empty file has no array to open",
+			config:  JSONConfig{LineDelimited: false},
+			input:   "",
+			wantErr: "failed to read JSON array start",
+		},
+		{
+			name:    "a top-level object is not an array",
+			config:  JSONConfig{LineDelimited: false},
+			input:   `{"id": 1}`,
+			wantErr: "expected JSON array",
+		},
+		{
+			name:     "a canceled context stops the array before any element",
+			config:   JSONConfig{LineDelimited: false},
+			input:    `[{"id": 1}]`,
+			canceled: true,
+			wantErr:  context.Canceled.Error(),
+		},
+		{
+			name:        "a callback error stops the array",
+			config:      JSONConfig{LineDelimited: false},
+			input:       `[{"id": 1}, {"id": 2}]`,
+			callbackErr: errWriterClosed,
+			wantErr:     "failed to process record: writer closed",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+			parser := NewJSONParser(tc.config, types.NewStream("json", "json", nil))
+			records, err := streamedRecords(ctx, parser, strings.NewReader(tc.input), tc.callbackErr)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.True(t, IsDecodeFailure(err), "a decode error must carry the decode marker")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.want, records)
+		})
+	}
 }

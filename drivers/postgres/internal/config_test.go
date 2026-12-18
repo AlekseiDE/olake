@@ -36,6 +36,18 @@ func TestConfig_Validate(t *testing.T) {
 			},
 		},
 		{
+			name: "a blank schema fails",
+			config: &Config{
+				Host:     "localhost",
+				Port:     5432,
+				Username: "postgres",
+				Password: "secret",
+				Database: "postgres",
+				Schemas:  []string{"public", " "},
+			},
+			expectErr: true,
+		},
+		{
 			name: "valid config with ssl require",
 			config: &Config{
 				Host:     "db.internal",
@@ -214,8 +226,8 @@ func TestConfig_buildTLSConfig(t *testing.T) {
 				if !tlsCfg.InsecureSkipVerify {
 					t.Fatalf("expected InsecureSkipVerify=true for verify-ca")
 				}
-				if tlsCfg.VerifyPeerCertificate == nil {
-					t.Fatalf("expected VerifyPeerCertificate callback to be set for verify-ca")
+				if tlsCfg.VerifyConnection == nil {
+					t.Fatalf("expected VerifyConnection callback to be set for verify-ca")
 				}
 			},
 		},

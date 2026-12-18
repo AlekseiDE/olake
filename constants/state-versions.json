@@ -1,5 +1,5 @@
 {
-  "latest_state_version": 9,
+  "latest_state_version": 10,
   "baselines": [
     {
       "state_version": 0,
@@ -60,6 +60,12 @@
       "release_tag": "v1.2.0",
       "drivers": "*",
       "note": "decimal columns of precision up to 38 map to decimal(p,s) instead of Float64; older state keeps them as Float64"
+    },
+    {
+      "state_version": 10,
+      "release_tag": "v1.3.0",
+      "drivers": "*",
+      "note": "mysql TIMESTAMP is read as its UTC instant on every path (session time_zone '+00:00', binlog formatted in UTC; jdbc_url_params time_zone and loc are ignored); mysql DATE maps to date and DATETIME to timestamp without zone instead of timestamptz; every driver: arrow-writer day/hour partition values of timestamptz round down before 1970 and no longer saturate outside 1677-2262"
     }
   ]
 }

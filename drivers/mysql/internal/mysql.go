@@ -44,8 +44,7 @@ type MySQL struct {
 	BinlogConn *binlog.Connection
 	streams    []types.StreamInterface
 	state      *types.State // reference to globally present state
-	// effectiveTZ is the resolved timezone (e.g. for CDC binlog TimestampStringLocation).
-	// Derived from config (jdbc_url_params.time_zone) or detected from the DB session.
+	// effectiveTZ is the zone binlog TIMESTAMP values are formatted in (TimestampStringLocation), see binlogTimeZone.
 	effectiveTZ *time.Location
 	// typeMapping is mysqlTypeToDataTypes for the loaded state version, built once in Setup so the
 	// per-value conversion never rebuilds it.
@@ -137,21 +136,7 @@ func (m *MySQL) Setup(ctx context.Context) error {
 		return fmt.Errorf("failed to ping database: %w", err)
 	}
 
-	var resolved *time.Location
-	if tzOverride := strings.TrimSpace(m.config.JDBCURLParams["time_zone"]); tzOverride != "" {
-		resolved = resolveMySQLTimeZone(tzOverride, tzOverride, tzOverride)
-	}
-	if resolved == nil {
-		query := jdbc.MySQLTimeZoneQuery()
-		var sessionTimezone, globalTimezone, systemTimezone string
-		if err := client.QueryRowxContext(pingCtx, query).Scan(&sessionTimezone, &globalTimezone, &systemTimezone); err != nil {
-			logger.Warnf("mysql timezone detection failed; defaulting to UTC: %s", err)
-			resolved = time.UTC
-		} else {
-			resolved = resolveMySQLTimeZone(sessionTimezone, globalTimezone, systemTimezone)
-		}
-	}
-	m.effectiveTZ = resolved
+	m.effectiveTZ = m.binlogTimeZone(pingCtx, client)
 
 	m.client = client
 
@@ -214,6 +199,9 @@ func (m MySQL) GetStreamNames(ctx context.Context) ([]types.StreamID, error) {
 			return nil, fmt.Errorf("failed to scan table: %w", err)
 		}
 		tableNames = append(tableNames, types.StreamID{Namespace: schemaName, Name: tableName})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate tables: %w", err)
 	}
 	return tableNames, nil
 }
@@ -342,6 +330,23 @@ func (m *MySQL) Close() error {
 		}
 	}
 	return nil
+}
+
+// binlogTimeZone is the zone binlog TIMESTAMP values are formatted in: UTC from state version 10, matching
+// the UTC session; below it, jdbc_url_params.time_zone or else the zone the server reports.
+func (m *MySQL) binlogTimeZone(ctx context.Context, client *sqlx.DB) *time.Location {
+	if utils.IsFixedTimeSupported() {
+		return time.UTC
+	}
+	if tzOverride := strings.TrimSpace(m.config.JDBCURLParams["time_zone"]); tzOverride != "" {
+		return resolveMySQLTimeZone(tzOverride, tzOverride, tzOverride)
+	}
+	var sessionTimezone, globalTimezone, systemTimezone string
+	if err := client.QueryRowxContext(ctx, jdbc.MySQLTimeZoneQuery()).Scan(&sessionTimezone, &globalTimezone, &systemTimezone); err != nil {
+		logger.Warnf("mysql timezone detection failed; defaulting to UTC: %s", err)
+		return time.UTC
+	}
+	return resolveMySQLTimeZone(sessionTimezone, globalTimezone, systemTimezone)
 }
 
 // TODO: Add consistent timezone detection for CDC of other drivers as well.

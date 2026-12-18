@@ -83,4 +83,5 @@ else
 fi
 
 echo "Starting MongoDB with authentication..."
-exec mongod --replSet rs0 --bind_ip_all --port 27017 --keyFile /etc/mongodb/pki/keyfile 
+# The cache defaults to about half of the RAM, which the memory tests need for their sync containers.
+exec mongod --replSet rs0 --bind_ip_all --port 27017 --keyFile /etc/mongodb/pki/keyfile --wiredTigerCacheSizeGB 2

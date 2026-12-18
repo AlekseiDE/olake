@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -8,12 +9,15 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/datazip-inc/olake/constants"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils/errs"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -88,9 +92,15 @@ func TestSignalAwareRootContextCancelsOnSignal(t *testing.T) {
 
 	// Parent-mode branch: spawns one helper child per signal case and fails
 	// the subtest if the child exits non-zero.
+	// os.Executable rather than os.Args[0]: the parent process controls argv, the kernel controls this.
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cmd := exec.Command(os.Args[0], "-test.run=TestSignalAwareRootContextCancelsOnSignal")
+			cmd := exec.Command(self, "-test.run=TestSignalAwareRootContextCancelsOnSignal")
 			cmd.Env = append(os.Environ(), "OLAKE_SIGNAL_CONTEXT_HELPER=1", "OLAKE_TEST_SIGNAL="+tt.env)
 
 			if output, err := cmd.CombinedOutput(); err != nil {
@@ -396,6 +406,91 @@ func TestRecoverToError(t *testing.T) {
 				"message should say a panic happened, got %q", err.Error())
 			if tc.expectedMessage != "" {
 				assert.Contains(t, err.Error(), tc.expectedMessage)
+			}
+		})
+	}
+}
+
+// rootHookRan guards the one run of the root hook a test process may make: its telemetry.Init
+// closes a channel, so a second run would panic.
+var rootHookRan atomic.Bool
+
+func TestRootCmd(t *testing.T) {
+	// The config sits in testLogDir: the root hook restarts the logger in the config's folder,
+	// which is where the other tests read their log lines.
+	catalogFolder := filepath.Join(testLogDir, "catalog")
+	testCases := []struct {
+		name string
+		args []string
+		// rootHook runs RootCmd's own PersistentPreRunE, which runCLI leaves out
+		rootHook bool
+		// wantHelp are lines the printed help holds
+		wantHelp []string
+		wantErr  string
+		// wantSettings are the viper settings the run leaves
+		wantSettings map[string]string
+	}{
+		{
+			name:     "olake without a command prints its help, listing the commands",
+			args:     []string{},
+			wantHelp: []string{"olake [command]", "Available Commands:", "clear-destination", "discover", "sync"},
+		},
+		{
+			name:    "an unknown command is rejected",
+			args:    []string{"replicate"},
+			wantErr: "'replicate' is an invalid command. Use 'olake --help' to display usage guide",
+		},
+		{
+			name: "the root hook derives the run's files from the config folder and the catalog flags",
+			args: []string{
+				"spec", "--available-query-engines", "--encryption-key", "olake-key",
+				"--config", filepath.Join(testLogDir, "source.json"),
+				"--available-streams", filepath.Join(catalogFolder, "available.json"),
+			},
+			rootHook: true,
+			wantSettings: map[string]string{
+				constants.ConfigFolder:                   testLogDir,
+				constants.StatePath:                      filepath.Join(testLogDir, "state.json"),
+				constants.StreamsPath:                    filepath.Join(testLogDir, "streams.json"),
+				constants.AvailableStreamsPath:           filepath.Join(catalogFolder, "available.json"),
+				constants.SelectedStreamsPath:            filepath.Join(testLogDir, "selected_streams.json"),
+				constants.DifferencePath:                 filepath.Join(catalogFolder, "difference_streams.json"),
+				constants.DifferenceAvailableStreamsPath: filepath.Join(catalogFolder, "difference_available_streams.json"),
+				constants.DifferenceSelectedStreamsPath:  filepath.Join(catalogFolder, "difference_selected_streams.json"),
+				constants.EncryptionKey:                  "olake-key",
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.rootHook {
+				if !rootHookRan.CompareAndSwap(false, true) {
+					t.Skip("the root hook already ran in this process")
+				}
+				// runCLI drops the root's hook, so spec runs it as its own persistent pre-run
+				specCmd.PersistentPreRunE = RootCmd.PersistentPreRunE
+				t.Cleanup(func() {
+					specCmd.PersistentPreRunE = nil
+					viper.Set(constants.EncryptionKey, "")
+				})
+			}
+			var help bytes.Buffer
+			RootCmd.SetOut(&help)
+			t.Cleanup(func() { RootCmd.SetOut(nil) })
+
+			err := runCLI(t, &commandTestSource{}, t.TempDir(), tc.args...)
+
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			for _, line := range tc.wantHelp {
+				assert.Contains(t, help.String(), line)
+			}
+			for key, want := range tc.wantSettings {
+				assert.Equal(t, want, viper.GetString(key), key)
 			}
 		})
 	}

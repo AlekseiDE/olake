@@ -25,6 +25,8 @@ const (
 	TimestampMilli DataType = "timestamp_milli" // storing datetime up to 3 precisions
 	TimestampMicro DataType = "timestamp_micro" // storing datetime up to 6 precisions
 	TimestampNano  DataType = "timestamp_nano"  // storing datetime up to 9 precisions
+	Date           DataType = "date"            // calendar day, no time of day or zone
+	DateTime       DataType = "timestamp_ntz"   // wall-clock date and time, no zone
 	Binary         DataType = "binary"
 	FixedBinary    DataType = "fixed_binary(%d)"
 	BigDecimal     DataType = "big_decimal"
@@ -39,17 +41,21 @@ var (
 
 // Tree Representation of TypeWeights
 //
-//                                        10 (Binary)
+//                                        12 (Binary)
 //                                       /           \
-//                              5 (String)            \ 11 (FixedBinary)
+//                              5 (String)            \ 13 (FixedBinary)
 //                            /            \
-//             3 (Float64)   /              \ 9 (TimestampNano)
+//             3 (Float64)   /              \ 11 (TimestampNano)
 //                         /  \             /
-//             2 (Int64)  /    \4(Float32) / 8 (TimestampMicro)
+//             2 (Int64)  /    \4(Float32) / 10 (TimestampMicro)
 //                       /                /
-//            1 (Int32) /                / 7 (TimestampMilli)
+//            1 (Int32) /                / 9 (TimestampMilli)
 //                     /                /
-//           0 (Bool) /                / 6 (Timestamp)
+//           0 (Bool) /                / 8 (Timestamp)
+//                                    /
+//                                   / 7 (DateTime)
+//                                  /
+//                                 / 6 (Date)
 //
 
 var TypeWeights = map[DataType]int{
@@ -59,12 +65,14 @@ var TypeWeights = map[DataType]int{
 	Float64:        3,
 	Float32:        4,
 	String:         5,
-	TimestampNano:  9,
-	TimestampMicro: 8,
-	TimestampMilli: 7,
-	Timestamp:      6,
-	Binary:         10,
-	FixedBinary:    11,
+	Date:           6,
+	DateTime:       7,
+	Timestamp:      8,
+	TimestampMilli: 9,
+	TimestampMicro: 10,
+	TimestampNano:  11,
+	Binary:         12,
+	FixedBinary:    13,
 }
 
 // ValueType is the type d's inherent value type ignoring the parameters
@@ -128,6 +136,8 @@ var destinationTypes = destinationTypesMap{
 	TimestampMilli: {"timestamptz", timestampNode},
 	TimestampMicro: {"timestamptz", timestampNode},
 	TimestampNano:  {"timestamptz", timestampNode},
+	Date:           {"date", plainNode(parquet.Date)},
+	DateTime:       {"timestamp", dateTimeNode},
 	Object:         {"string", plainNode(parquet.String)}, // nested structures are serialized as strings
 	Array:          {"string", plainNode(parquet.String)},
 	Binary:         {"binary", leafNode(parquet.ByteArrayType)},
@@ -164,6 +174,8 @@ var icebergToDataType = icebergToDataTypeMap{
 	"float":           Float32,
 	"double":          Float64,
 	"timestamptz":     TimestampMicro,
+	"date":            Date,
+	"timestamp":       DateTime, // no zone: OLake's Timestamp is iceberg's timestamptz
 	"string":          String,
 	"binary":          Binary,
 	"fixed[%d]":       FixedBinary,

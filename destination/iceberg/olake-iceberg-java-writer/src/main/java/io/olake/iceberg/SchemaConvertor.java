@@ -133,9 +133,15 @@ public class SchemaConvertor {
                   // Exact text; a narrower scale pads with zeros, a wider one throws rather than round.
                   if (value.hasStringValue()) return new BigDecimal(value.getStringValue()).setScale(((Types.DecimalType) field.type()).scale(), RoundingMode.UNNECESSARY);
                   return null;
+              case DATE:
+                  // Days since epoch, as the Go legacy writer encodes a date.
+                  if (value.hasIntValue()) return DateTimeUtil.dateFromDays(value.getIntValue());
+                  return null;
               case TIMESTAMP:
-                  // Epoch micros, matching what the Go legacy writer encodes for timestamptz.
-                  if (value.hasLongValue()) return DateTimeUtil.timestamptzFromMicros(value.getLongValue());
+                  // Epoch micros; for a timestamp without zone they are the wall clock read as UTC.
+                  if (value.hasLongValue()) return ((Types.TimestampType) field.type()).shouldAdjustToUTC()
+                          ? DateTimeUtil.timestamptzFromMicros(value.getLongValue())
+                          : DateTimeUtil.timestampFromMicros(value.getLongValue());
                   return null;
               default:
                   return value;
@@ -188,6 +194,8 @@ public class SchemaConvertor {
         return Types.UUIDType.get();
       case "binary":
         return Types.BinaryType.get();
+      case "date":
+        return Types.DateType.get();
       case "timestamp":
           return Types.TimestampType.withoutZone();
       case "timestamptz":

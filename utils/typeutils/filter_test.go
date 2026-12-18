@@ -470,6 +470,43 @@ func TestFilterRecords_AllIcebergTypes(t *testing.T) {
 		assert.Len(t, result, 2)
 	})
 
+	t.Run("date", func(t *testing.T) {
+		records := []types.RawRecord{
+			makeRecord(map[string]any{"born": NewDate(time.Date(2024, 3, 9, 0, 0, 0, 0, time.UTC))}),
+			makeRecord(map[string]any{"born": NewDate(time.Date(2024, 3, 10, 0, 0, 0, 0, time.UTC))}),
+			makeRecord(map[string]any{"born": NewDate(time.Date(2024, 3, 11, 0, 0, 0, 0, time.UTC))}),
+		}
+		filter := types.FilterConfig{
+			LogicalOperator: "AND",
+			Conditions: []types.FilterCondition{
+				{Column: "born", Operator: ">=", Value: "2024-03-10"},
+			},
+		}
+		schema := makeIcebergSchema(map[string]string{"born": "date"})
+
+		result, err := FilterRecords(ctx, records, filter, false, schema, utils.Reformat, false)
+		require.NoError(t, err)
+		assert.Len(t, result, 2)
+	})
+
+	t.Run("timestamp without zone", func(t *testing.T) {
+		records := []types.RawRecord{
+			makeRecord(map[string]any{"seen": NewDateTime(time.Date(2024, 3, 10, 9, 59, 59, 0, time.UTC))}),
+			makeRecord(map[string]any{"seen": NewDateTime(time.Date(2024, 3, 10, 10, 0, 0, 0, time.UTC))}),
+		}
+		filter := types.FilterConfig{
+			LogicalOperator: "AND",
+			Conditions: []types.FilterCondition{
+				{Column: "seen", Operator: "=", Value: "2024-03-10 10:00:00"},
+			},
+		}
+		schema := makeIcebergSchema(map[string]string{"seen": "timestamp"})
+
+		result, err := FilterRecords(ctx, records, filter, false, schema, utils.Reformat, false)
+		require.NoError(t, err)
+		assert.Len(t, result, 1)
+	})
+
 	t.Run("fixed", func(t *testing.T) {
 		records := []types.RawRecord{
 			makeRecord(map[string]any{"hash": []byte("abc")}),

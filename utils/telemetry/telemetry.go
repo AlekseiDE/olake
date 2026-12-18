@@ -38,7 +38,20 @@ const (
 	defaultService = "CLI"
 	// maxUIConfigSize bounds the read: the file is written by another process.
 	maxEventPropsFileSize = 1 << 20 // 1 MiB
+	// aiAgentEnv is set to true by an AI agent (the OLake agent skills, or any agent that runs OLake), so runs an agent drives can be counted.
+	aiAgentEnv = "IS_AI_AGENT"
+	// aiAgentNameEnv names the agent that set IS_AI_AGENT (claude-code, codex, cursor), so agents can be told apart.
+	aiAgentNameEnv = "AI_AGENT_NAME"
+	aiAgentNameKey = "ai_agent_name"
+	// maxAIAgentNameLen bounds the name; a longer or odd value is sent as otherAIAgentName.
+	maxAIAgentNameLen = 32
+	// unknownAIAgentName is sent for an agent run that names no agent; otherAIAgentName for a name that is not a plain identifier.
+	unknownAIAgentName = "unknown"
+	otherAIAgentName   = "other"
 )
+
+// aiAgentNameRe is what a name may hold, so free text (a user name, a path) never reaches the events.
+var aiAgentNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 
 // PropsFiles returns optional job-dir files S3 mode should fetch so Init can read them.
 func PropsFiles() []*string {
@@ -62,6 +75,10 @@ type Telemetry struct {
 	ipAddress    string
 	locationInfo *LocationInfo
 	userID       string
+	// isAIAgent reports whether an AI agent launched this run (telemetry.json, else IS_AI_AGENT).
+	isAIAgent bool
+	// aiAgentName is the agent that launched this run (telemetry.json, else AI_AGENT_NAME); empty when isAIAgent is false.
+	aiAgentName string
 	// eventProps is the telemetry.json object merged onto every event last, so caller keys override the CLI defaults.
 	eventProps map[string]interface{}
 }
@@ -110,11 +127,14 @@ func Init() {
 		}
 		ip := getOutboundIP()
 		eventProps := loadEventProps()
+		isAIAgent := getAIAgent(eventProps)
 		telemetry = &Telemetry{
-			httpClient: &http.Client{Timeout: 5 * time.Second},
-			userID:     getUserID(eventProps),
-			service:    getService(eventProps),
-			eventProps: eventProps,
+			httpClient:  &http.Client{Timeout: 5 * time.Second},
+			userID:      getUserID(eventProps),
+			service:     getService(eventProps),
+			isAIAgent:   isAIAgent,
+			aiAgentName: getAIAgentName(eventProps, isAIAgent),
+			eventProps:  eventProps,
 			platform: platformInfo{
 				OS:           runtime.GOOS,
 				Arch:         runtime.GOARCH,
@@ -122,6 +142,9 @@ func Init() {
 				DeviceCPU:    fmt.Sprintf("%d cores", runtime.NumCPU()),
 			},
 			ipAddress: ip,
+		}
+		if telemetry.isAIAgent {
+			logger.Infof("telemetry: run started by an AI agent (is_ai_agent=true, ai_agent_name=%s)", telemetry.aiAgentName)
 		}
 
 		if ip != ipNotFoundPlaceholder {
@@ -435,6 +458,8 @@ func (t *Telemetry) sendEvent(event string, props map[string]interface{}) error 
 		"distinct_id":         t.userID,
 		"time":                time.Now().Unix(),
 		"event_original_name": eventName,
+		"is_ai_agent":         t.isAIAgent,
+		aiAgentNameKey:        t.aiAgentName,
 	}
 
 	for key, value := range properties {
@@ -445,6 +470,8 @@ func (t *Telemetry) sendEvent(event string, props map[string]interface{}) error 
 	for key, value := range t.eventProps {
 		props[key] = value
 	}
+	// The name is always the cleaned one, also when telemetry.json carries it.
+	props[aiAgentNameKey] = t.aiAgentName
 
 	body := map[string]interface{}{
 		"event":      eventName,
@@ -494,6 +521,45 @@ func getOutboundIP() string {
 	}
 
 	return string(ip)
+}
+
+// aiAgentRun reports whether IS_AI_AGENT is true; unset or unparsable is false.
+func aiAgentRun() bool {
+	isAIAgent, _ := strconv.ParseBool(os.Getenv(aiAgentEnv))
+	return isAIAgent
+}
+
+// getAIAgent returns telemetry.json's is_ai_agent, which the UI sets per job, defaulting to IS_AI_AGENT.
+func getAIAgent(eventProps map[string]interface{}) bool {
+	if isAIAgent, ok := eventProps["is_ai_agent"].(bool); ok {
+		return isAIAgent
+	}
+	return aiAgentRun()
+}
+
+// getAIAgentName returns the agent that launched an agent run: telemetry.json's ai_agent_name, which the UI
+// sets per job, else AI_AGENT_NAME, cleaned by normalizeAIAgentName. It is empty when the run is not an agent's.
+func getAIAgentName(eventProps map[string]interface{}, isAIAgent bool) string {
+	if !isAIAgent {
+		return ""
+	}
+	if name, ok := eventProps[aiAgentNameKey].(string); ok && strings.TrimSpace(name) != "" {
+		return normalizeAIAgentName(name)
+	}
+	return normalizeAIAgentName(os.Getenv(aiAgentNameEnv))
+}
+
+// normalizeAIAgentName lower-cases and trims name. Empty gives unknownAIAgentName; a name longer than
+// maxAIAgentNameLen or with characters other than [a-z0-9._-] gives otherAIAgentName.
+func normalizeAIAgentName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	switch {
+	case name == "":
+		return unknownAIAgentName
+	case len(name) > maxAIAgentNameLen || !aiAgentNameRe.MatchString(name):
+		return otherAIAgentName
+	}
+	return name
 }
 
 // getService returns telemetry.json's service, defaulting to the CLI.

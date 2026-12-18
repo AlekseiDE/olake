@@ -22,7 +22,7 @@ on:
       - '.dockerignore'
       - 'Makefile'
       - 'drivers/*/driver.mk'
-      - 'drivers/**.conf'
+      - 'drivers/**/*.conf'
       - 'constants/state-versions.json'
       - 'tests/**'
       - 'drivers/*/docker-compose.yml'
@@ -36,6 +36,13 @@ on:
     branches:
       - "*"
     paths: *paths
+  merge_group:
+    types: [checks_requested]
+
+# A new push to a PR cancels that PR's older run; push and manual runs each get their own group.
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   preflight:
@@ -45,6 +52,7 @@ jobs:
       contents: read
       pull-requests: read
       packages: read
+      statuses: read
     with:
       go-checks: true
     secrets: inherit
@@ -52,7 +60,7 @@ jobs:
   approve:
     name: Approve Test Deployment
     needs: preflight
-    if: needs.preflight.outputs.drivers != '[]'
+    if: needs.preflight.outputs.drivers != '[]' && needs.preflight.outputs.redundant != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: ${{ github.event_name == 'pull_request' && !(github.head_ref == 'staging' && github.base_ref == 'master') && 'integration_tests' || '' }}
@@ -61,6 +69,7 @@ jobs:
       drivers: ${{ needs.preflight.outputs.drivers }}
       sources: ${{ needs.preflight.outputs.sources }}
       drivers-with-compatibility-tests: ${{ needs.preflight.outputs.drivers-with-compatibility-tests }}
+      drivers-with-memory-tests: ${{ needs.preflight.outputs.drivers-with-memory-tests }}
       base-image-misses: ${{ needs.preflight.outputs.base-image-misses }}
     steps:
       - run: echo "Approved -- running the end to end tests"
@@ -68,9 +77,9 @@ jobs:
   integration-tests:
     name: Integration Test ${{ matrix.name }}
     needs: approve
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: ubuntu-latest
-    environment: ${{ needs.approve.outputs.attempt != github.run_attempt && !(github.head_ref == 'staging' && github.base_ref == 'master') && 'integration_tests' || '' }}
+    environment: ${{ github.event_name == 'pull_request' && needs.approve.outputs.attempt != github.run_attempt && !(github.head_ref == 'staging' && github.base_ref == 'master') && 'integration_tests' || '' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -180,9 +189,9 @@ jobs:
   base-images:
     name: Build base branch driver images
     needs: approve
-    if: github.event_name == 'pull_request' && needs.approve.outputs.base-image-misses != '' && needs.approve.outputs.base-image-misses != '[]'
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.approve.outputs.base-image-misses != '' && needs.approve.outputs.base-image-misses != '[]'
     runs-on: ubuntu-latest
-    environment: ${{ needs.approve.outputs.attempt != github.run_attempt && !(github.head_ref == 'staging' && github.base_ref == 'master') && 'integration_tests' || '' }}
+    environment: ${{ github.event_name == 'pull_request' && needs.approve.outputs.attempt != github.run_attempt && !(github.head_ref == 'staging' && github.base_ref == 'master') && 'integration_tests' || '' }}
     permissions:
       contents: read
       packages: write
@@ -195,14 +204,14 @@ jobs:
         uses: ./.github/actions/commit-image
         with:
           drivers: ${{ join(fromJSON(needs.approve.outputs.base-image-misses), ' ') }}
-          sha: ${{ github.event.pull_request.base.sha }}
+          sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           cache-repo: ghcr.io/${{ github.repository }}
           username: ${{ github.actor }}
           token: ${{ secrets.GITHUB_TOKEN }}
           path: tests/.compat-base
 
   test-backward-compatibility:
-    name: Backward Compatibility with ${{ github.event.pull_request.base.ref }}
+    name: Backward Compatibility with ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
     needs: [approve, integration-tests, base-images]
     if: ${{ !cancelled() && needs.approve.outputs.drivers-with-compatibility-tests != '[]' && needs.integration-tests.result == 'success' && (needs.base-images.result == 'success' || needs.base-images.result == 'skipped') }}
     permissions:
@@ -211,9 +220,9 @@ jobs:
       actions: read
     strategy:
       matrix:
-        baseline: ${{ fromJSON(github.event_name == 'pull_request' && format('["{0}"]', github.event.pull_request.base.sha) || '[]') }}
+        baseline: ${{ fromJSON(github.event_name == 'pull_request' && format('["{0}"]', github.event.pull_request.base.sha) || github.event_name == 'merge_group' && format('["{0}"]', github.event.merge_group.base_sha) || '[]') }}
     runs-on: 32gb-runner
-    environment: ${{ needs.approve.outputs.attempt != github.run_attempt && !(github.head_ref == 'staging' && github.base_ref == 'master') && 'integration_tests' || '' }}
+    environment: ${{ github.event_name == 'pull_request' && needs.approve.outputs.attempt != github.run_attempt && !(github.head_ref == 'staging' && github.base_ref == 'master') && 'integration_tests' || '' }}
     timeout-minutes: 90
     env:
       DRIVERS: ${{ join(fromJSON(needs.approve.outputs.drivers-with-compatibility-tests), ' ') }}
@@ -314,6 +323,49 @@ jobs:
         env:
           OLAKE_PRE_BUILT_IMAGE: olakego/source-${{ matrix.driver }}:local
         run: make test.compatibility.${{ matrix.driver }} COMPATIBILITY_BASELINE="${{ inputs.baseline }}"
+
+  memory-benchmark-tests:
+    name: Memory Benchmark Test ${{ matrix.driver }}
+    needs: [approve, integration-tests]
+    if: needs.approve.outputs.drivers-with-memory-tests != '[]'
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    environment: ${{ needs.approve.outputs.attempt != github.run_attempt && !(github.head_ref == 'staging' && github.base_ref == 'master') && 'integration_tests' || '' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: ${{ fromJSON(needs.approve.outputs.drivers-with-memory-tests) }}
+    steps:
+      - *checkout
+      - *data-dirs
+      - *driver-deps
+      - *containers
+      - *buildx
+      - *jar
+
+      - name: Restore driver image
+        id: image
+        background: true
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRIVERS: ${{ matrix.driver }}
+        run: .github/scripts/restore-driver-images.sh
+
+      - *go
+      - *go-caches
+      - *test-build
+      - *wait-background
+      - *wait-ready
+      - *catalog
+
+      - name: Run memory benchmark tests
+        env:
+          OLAKE_PRE_BUILT_IMAGE: olakego/source-${{ matrix.driver }}:local
+        run: make test.memory.${{ matrix.driver }}
 
   # Benchmarks against the remote instances, so it shares this run's preflight but none of its
   # stack: no local containers, and the approval is its own environment (which is also where its AWS
