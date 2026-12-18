@@ -440,10 +440,10 @@ func TestReaderManagerWaitForPartitionAssignment(t *testing.T) {
 		sessionTimeout time.Duration
 	}{
 		{
-			name: "a cancelled sync returns its own error",
+			name: "a canceled sync returns its own error",
 		},
 		{
-			name:           "a cancelled sync with a session timeout does not blame the broker",
+			name:           "a canceled sync with a session timeout does not blame the broker",
 			sessionTimeout: 30 * time.Minute,
 		},
 	}
