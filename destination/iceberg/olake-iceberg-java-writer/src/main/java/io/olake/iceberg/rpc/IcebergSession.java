@@ -23,8 +23,12 @@ public class IcebergSession {
     public ArrowDeletionVectorWriter dvWriter;
 
     public IcebergSession(Table icebergTable, boolean upsert, String identifierField, DeleteMode deleteMode) {
+        this(icebergTable, upsert, identifierField, deleteMode, true);
+    }
+
+    public IcebergSession(Table icebergTable, boolean upsert, String identifierField, DeleteMode deleteMode, boolean keepDeletes) {
         this.icebergTable = icebergTable;
-        this.op = new IcebergTableOperator(upsert, deleteMode, identifierField);
+        this.op = new IcebergTableOperator(upsert, deleteMode, identifierField, keepDeletes);
         this.identifierField = identifierField;
         this.upsert = upsert;
         this.deleteMode = deleteMode;

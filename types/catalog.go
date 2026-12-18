@@ -90,6 +90,7 @@ type SnapshotTarget struct {
 	DestinationTable    string  `json:"destination_table,omitempty"`
 	PartitionRegex      string  `json:"partition_regex,omitempty"`
 	UpdateType          *string `json:"update_type,omitempty"`
+	HardDelete          bool    `json:"hard_delete,omitempty"`
 }
 
 type StreamMetadata struct {
@@ -99,6 +100,7 @@ type StreamMetadata struct {
 	AppendMode     *bool   `json:"append_mode,omitempty"`
 	Normalization  *bool   `json:"normalization,omitempty"`
 	UpdateType     *string `json:"update_type,omitempty"`
+	HardDelete     bool    `json:"hard_delete,omitempty"`
 	// When enabled, source column names are preserved as-is; otherwise utils.Reformat() is applied to generate destination-safe lowercase column names.
 	UseSourceColumnNames bool `json:"use_source_column_names,omitempty"`
 	//legacy filter input
@@ -533,9 +535,10 @@ func GetStreamsDelta(oldStreams, newStreams *Catalog, destinationType Destinatio
 				// check cursor field if SyncMode is incremental
 				cursorDelta := newSyncMode == INCREMENTAL && oldCursorField != newCursorField
 
-				// append_mode, dedup_keys and update_type only shape upsert writes
+				// append_mode, hard_delete, dedup_keys and update_type only shape upsert writes
 				upsertDelta := upsertSupported &&
 					((oldConfigured.AppendModeEnabled() != newConfigured.AppendModeEnabled()) ||
+						(oldConfigured.HardDeleteEnabled() != newConfigured.HardDeleteEnabled()) ||
 						!reflect.DeepEqual(oldMetadata.DedupKeys, newMetadata.DedupKeys) ||
 						dvDelta)
 

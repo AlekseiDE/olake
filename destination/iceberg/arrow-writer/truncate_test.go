@@ -82,6 +82,10 @@ func (m *mockStreamIndex) Commit(batch *types.StreamIndexThread, snap *int64) er
 		m.rows[k] = loc
 		return nil
 	})
+	_ = batch.RangeDeletes(func(k string) error {
+		delete(m.rows, k)
+		return nil
+	})
 	if snap != nil {
 		m.commitSnap = *snap
 	}

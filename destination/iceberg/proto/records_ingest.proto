@@ -55,6 +55,9 @@ message IcebergPayload {
     // COMMIT: when true, atomically removes all pre-existing rows in the table before applying
     // any files staged in this commit (CDC TRUNCATE TABLE).
     bool truncate_table = 13;
+    // GET_OR_CREATE_TABLE: when true in upsert mode, CDC deletes remove the row without
+    // writing a soft-delete tombstone (_op_type = "d"). Defaults to false (stock soft delete).
+    bool hard_delete = 14;
   }
 
   message SchemaField {

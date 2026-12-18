@@ -83,12 +83,16 @@ public class IcebergTableOperator {
   ArrayList<DeleteFile> rewrittenDeleteFiles = new ArrayList<>();
 
   public IcebergTableOperator(boolean upsert_records) {
-    this(upsert_records, DeleteMode.EQUALITY, null);
+    this(upsert_records, DeleteMode.EQUALITY, null, true);
   }
 
   public IcebergTableOperator(boolean upsert_records, DeleteMode deleteMode, String identifierField) {
+    this(upsert_records, deleteMode, identifierField, true);
+  }
+
+  public IcebergTableOperator(boolean upsert_records, DeleteMode deleteMode, String identifierField, boolean keepDeletes) {
     writerFactory2 = new IcebergTableWriterFactory();
-    writerFactory2.keepDeletes = true;
+    writerFactory2.keepDeletes = keepDeletes;
     writerFactory2.upsert = upsert_records;
     writerFactory2.deleteMode = deleteMode;
     writerFactory2.identifierField = identifierField;
@@ -495,18 +499,29 @@ public class IcebergTableOperator {
           }
 
           if (usePositionalDeletes && trackable != null) {
-            CharSequence pathCs = trackable.currentPath(record);
-            long pos = trackable.currentRows(record);
-            String path = pathCs != null ? pathCs.toString() : null;
+            if (trackable.willWrite(record)) {
+              CharSequence pathCs = trackable.currentPath(record);
+              long pos = trackable.currentRows(record);
+              String path = pathCs != null ? pathCs.toString() : null;
 
-            if (currentPath == null || !currentPath.equals(path) || pos != runStartPos + runCount) {
-              addRange(filePositionMap, currentPath, runStartIdx, runStartPos, runCount);
-              currentPath = path;
-              runStartIdx = i;
-              runStartPos = pos;
-              runCount = 1;
+              if (currentPath == null || !currentPath.equals(path)
+                  || pos != runStartPos + runCount || i != runStartIdx + runCount) {
+                addRange(filePositionMap, currentPath, runStartIdx, runStartPos, runCount);
+                currentPath = path;
+                runStartIdx = i;
+                runStartPos = pos;
+                runCount = 1;
+              } else {
+                runCount++;
+              }
             } else {
-              runCount++;
+              // Hard delete does not append a data row; flush any active run so the skipped
+              // batch index is never mapped to a data file position.
+              addRange(filePositionMap, currentPath, runStartIdx, runStartPos, runCount);
+              currentPath = null;
+              runStartIdx = -1;
+              runStartPos = -1;
+              runCount = 0;
             }
           }
 

@@ -33,6 +33,7 @@ type ArrowWriter struct {
 	writers        map[string]*Writer
 	createdFiles   map[string]*PartitionFiles
 	upsertMode     bool
+	hardDelete     bool
 	indexThread    *types.StreamIndexThread
 	// deleteMode decides how superseded rows are expressed: under DeletionVector, positions stream to the server as Puffin vectors instead of a delete file.
 	deleteMode types.UpdateType
@@ -94,6 +95,7 @@ func New(ctx context.Context, options *destination.Options, partitionInfo []inte
 		writers:       make(map[string]*Writer),
 		createdFiles:  make(map[string]*PartitionFiles),
 		upsertMode:    upsertMode,
+		hardDelete:    upsertMode && stream.Self() != nil && stream.Self().HardDeleteEnabled(),
 		indexThread:   indexThread,
 		deleteMode:    stream.GetUpdateType(),
 
@@ -192,9 +194,35 @@ func (w *ArrowWriter) extract(ctx context.Context, records []types.RawRecord) er
 			return err
 		}
 
-		writer.data = append(writer.data, rec)
 		recordOpType := rec.OlakeColumns[constants.OpType].(string)
 		recordOlakeID := rec.OlakeColumns[constants.OlakeID].(string)
+
+		if w.upsertMode && w.hardDelete && recordOpType == "d" {
+			// Hard delete: emit delete without appending a tombstone row to the data file.
+			if w.indexThread != nil {
+				previous, found, err := w.indexThread.Lookup(recordOlakeID)
+				if err != nil {
+					return fmt.Errorf("failed to look up row[%s] in index: %s", recordOlakeID, err)
+				}
+				if found {
+					writer.positionalDeletes = append(writer.positionalDeletes, PositionalDelete{
+						FilePath: previous.FilePath,
+						Position: previous.Position,
+					})
+					w.indexThread.Delete(recordOlakeID)
+				}
+			} else {
+				if prev, seen := writer.olakeIDPosition[recordOlakeID]; seen {
+					writer.positionalDeletes = append(writer.positionalDeletes, prev)
+					delete(writer.olakeIDPosition, recordOlakeID)
+				} else if !w.truncated {
+					writer.equalityDeletes = append(writer.equalityDeletes, recordOlakeID)
+				}
+			}
+			continue
+		}
+
+		writer.data = append(writer.data, rec)
 		filePosition := writer.dataWriter.currentRowCount + int64(len(writer.data)-1)
 
 		if w.indexThread != nil {
@@ -278,14 +306,16 @@ func (w *ArrowWriter) Write(ctx context.Context, records []types.RawRecord) erro
 	}
 
 	for pKey, writer := range w.writers {
-		if len(writer.data) == 0 {
+		if len(writer.data) == 0 && len(writer.equalityDeletes) == 0 && len(writer.positionalDeletes) == 0 {
 			continue
 		}
 
 		if w.upsertMode {
 			if w.deleteMode == types.UpdateTypeDeletionVector {
-				if err := w.queueVectorDeletes(ctx, writer.positionalDeletes, writer.dataWriter.partitionValues); err != nil {
-					return err
+				if len(writer.positionalDeletes) > 0 {
+					if err := w.queueVectorDeletes(ctx, writer.positionalDeletes, writer.dataWriter.partitionValues); err != nil {
+						return err
+					}
 				}
 			} else if len(writer.positionalDeletes) > 0 {
 				posRecord := createPositionalDeleteArrowRecord(writer.positionalDeletes, w.allocator, w.arrowSchema[fileTypePositionalDelete])
@@ -303,7 +333,7 @@ func (w *ArrowWriter) Write(ctx context.Context, records []types.RawRecord) erro
 				}
 			}
 
-			if writer.equalityDeleteWriter != nil {
+			if writer.equalityDeleteWriter != nil && len(writer.equalityDeletes) > 0 {
 				record := createDeleteArrowRecord(writer.equalityDeletes, w.allocator, w.arrowSchema[fileTypeEqualityDelete])
 				if err := writer.equalityDeleteWriter.currentWriter.WriteBuffered(record); err != nil {
 					record.Release()
@@ -320,22 +350,24 @@ func (w *ArrowWriter) Write(ctx context.Context, records []types.RawRecord) erro
 			}
 		}
 
-		record, err := createArrowRecord(writer.data, w.allocator, w.arrowSchema[fileTypeData])
-		if err != nil {
-			return fmt.Errorf("failed to create arrow record: %s", err)
-		}
+		if len(writer.data) > 0 {
+			record, err := createArrowRecord(writer.data, w.allocator, w.arrowSchema[fileTypeData])
+			if err != nil {
+				return fmt.Errorf("failed to create arrow record: %s", err)
+			}
 
-		if err := writer.dataWriter.currentWriter.WriteBuffered(record); err != nil {
+			if err := writer.dataWriter.currentWriter.WriteBuffered(record); err != nil {
+				record.Release()
+
+				return fmt.Errorf("failed to write data record: %s", err)
+			}
+
+			writer.dataWriter.currentRowCount += record.NumRows()
 			record.Release()
 
-			return fmt.Errorf("failed to write data record: %s", err)
-		}
-
-		writer.dataWriter.currentRowCount += record.NumRows()
-		record.Release()
-
-		if writer.dataWriter, err = w.checkAndFlush(ctx, writer.dataWriter, pKey); err != nil {
-			return err
+			if writer.dataWriter, err = w.checkAndFlush(ctx, writer.dataWriter, pKey); err != nil {
+				return err
+			}
 		}
 
 		// written records must not stay reachable through the reused backing array

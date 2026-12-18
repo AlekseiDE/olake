@@ -118,6 +118,7 @@ public class OlakeRowsIngester extends RecordIngestServiceGrpc.RecordIngestServi
                 String identifierField = metadata.getIdentifierField();
                 boolean declareIdentifierFields = metadata.getDeclareIdentifierFields();
                 boolean upsert = metadata.getUpsert();
+                boolean keepDeletes = !metadata.getHardDelete();
                 DeleteMode deleteMode = DeleteMode.resolve(metadata.getDeleteMode());
                 List<IcebergPayload.SchemaField> schemaMetadata = metadata.getSchemaList();
                 List<Map<String, String>> partitionTransforms = toPartitionList(metadata.getPartitionFieldsList());
@@ -134,7 +135,7 @@ public class OlakeRowsIngester extends RecordIngestServiceGrpc.RecordIngestServi
                                     declareIdentifierFields ? identifierField : "", schemaMetadata)
                                     .convertToIcebergSchema();
                             Table icebergTable = loadOrCreateTable(tid, schema, partitionTransforms, deleteMode);
-                            return new IcebergSession(icebergTable, upsert, identifierField, deleteMode);
+                            return new IcebergSession(icebergTable, upsert, identifierField, deleteMode, keepDeletes);
                         });
             } else {
                 // RECORDS / COMMIT / EVOLVE_SCHEMA / REFRESH_TABLE_SCHEMA: the

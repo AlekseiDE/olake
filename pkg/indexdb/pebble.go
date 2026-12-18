@@ -227,6 +227,15 @@ func (i *pebbleIndex) Commit(batch *types.StreamIndexThread, snapshotID *int64) 
 		if err != nil {
 			return err
 		}
+		err = batch.RangeDeletes(func(key string) error {
+			if delErr := pending.Delete(rowKey(key), nil); delErr != nil {
+				return fmt.Errorf("failed to stage stream index delete for key[%s]: %s", key, delErr)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
 	}
 
 	if snapshotID != nil {

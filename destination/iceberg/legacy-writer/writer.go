@@ -22,6 +22,7 @@ type LegacyWriter struct {
 	server      internal.ServerClient
 	indexThread *types.StreamIndexThread
 	upsertMode  bool
+	hardDelete  bool
 	truncated   bool
 }
 
@@ -32,6 +33,7 @@ func New(options *destination.Options, schema map[string]string, stream types.St
 		stream:      stream,
 		server:      server,
 		upsertMode:  upsertMode,
+		hardDelete:  upsertMode && stream.Self() != nil && stream.Self().HardDeleteEnabled(),
 		indexThread: indexThread,
 	}
 }
@@ -70,6 +72,7 @@ func (w *LegacyWriter) Write(ctx context.Context, records []types.RawRecord) err
 	protoRecords := make([]*proto.IcebergPayload_IceRecord, 0, len(records))
 	sentRecords := make([]types.RawRecord, 0, len(records))
 	seenRecords := make(map[string]struct{}, len(records))
+	preBatchConsumed := make(map[string]struct{})
 	for _, record := range records {
 		if record.Data == nil {
 			continue
@@ -83,9 +86,16 @@ func (w *LegacyWriter) Write(ctx context.Context, records []types.RawRecord) err
 		// check if we need to write pos for the current record
 		// lookup u/i/d only. skip r and c
 		if w.indexThread != nil && opType != "r" && opType != "c" {
-			previous, found, err := w.indexThread.Lookup(olakeID)
-			if err != nil {
-				return fmt.Errorf("failed to look up row[%s] in index: %s", olakeID, err)
+			var (
+				previous types.RowLocation
+				found    bool
+				err      error
+			)
+			if _, consumed := preBatchConsumed[olakeID]; !consumed {
+				previous, found, err = w.indexThread.Lookup(olakeID)
+				if err != nil {
+					return fmt.Errorf("failed to look up row[%s] in index: %s", olakeID, err)
+				}
 			}
 			_, existsInBatch := seenRecords[olakeID]
 			if found {
@@ -93,6 +103,9 @@ func (w *LegacyWriter) Write(ctx context.Context, records []types.RawRecord) err
 				position := previous.Position
 				deleteFilePath = &filePath
 				deletePosition = &position
+				if olakeID != "" {
+					preBatchConsumed[olakeID] = struct{}{}
+				}
 			}
 			if w.stream.ResolveUpsertOp() && !found && !existsInBatch && opType == "u" {
 				opType = "c"
@@ -129,7 +142,11 @@ func (w *LegacyWriter) Write(ctx context.Context, records []types.RawRecord) err
 		protoRecords = append(protoRecords, iceRecord)
 		sentRecords = append(sentRecords, record)
 		if olakeID != "" {
-			seenRecords[olakeID] = struct{}{}
+			if w.upsertMode && w.hardDelete && opType == "d" {
+				delete(seenRecords, olakeID)
+			} else {
+				seenRecords[olakeID] = struct{}{}
+			}
 		}
 	}
 
@@ -161,20 +178,28 @@ func (w *LegacyWriter) Write(ctx context.Context, records []types.RawRecord) err
 	logger.Debugf("Thread[%s]: sent batch to Iceberg server, response: %s", w.options.ThreadID, ingestResponse.GetResult())
 
 	if w.indexThread != nil {
+		writtenLoc := make(map[int]types.RowLocation, len(sentRecords))
 		for _, fileMap := range ingestResponse.GetFilePositionMaps() {
 			logger.Debugf("Thread[%s]: file position map: %s (%d ranges)", w.options.ThreadID, fileMap.GetFilePath(), len(fileMap.GetRanges()))
 			for _, r := range fileMap.GetRanges() {
 				logger.Debugf("Thread[%s]:   range startIdx:%d startPos:%d count:%d", w.options.ThreadID, r.GetBatchStartIdx(), r.GetStartPosition(), r.GetCount())
 				for i := int32(0); i < r.GetCount(); i++ {
-					rec := sentRecords[r.GetBatchStartIdx()+i]
-					olakeID := rec.OlakeColumns[constants.OlakeID].(string)
-					// Soft-delete keeps the tombstone row on disk, so the index must
-					// point at the new location just like any other write (matches arrow).
-					w.indexThread.Put(olakeID, types.RowLocation{
+					writtenLoc[int(r.GetBatchStartIdx()+i)] = types.RowLocation{
 						FilePath: fileMap.GetFilePath(),
 						Position: r.GetStartPosition() + int64(i),
-					})
+					}
 				}
+			}
+		}
+		// Replay batch outcomes in arrival order so a hard-delete after an insert in the
+		// same batch deletes the key instead of leaving the superseded insert indexed, and
+		// a re-insert after a hard-delete records the new live position.
+		for idx, rec := range sentRecords {
+			olakeID, _ := rec.OlakeColumns[constants.OlakeID].(string)
+			if loc, written := writtenLoc[idx]; written {
+				w.indexThread.Put(olakeID, loc)
+			} else if w.upsertMode && w.hardDelete && rec.OlakeColumns[constants.OpType] == "d" {
+				w.indexThread.Delete(olakeID)
 			}
 		}
 	}
