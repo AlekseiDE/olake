@@ -433,3 +433,31 @@ func TestCreateReadersKeepMembersRequiresInstanceID(t *testing.T) {
 	err := manager.CreateReaders(context.Background(), nil)
 	assert.ErrorContains(t, err, "KeepMembers requires InstanceID")
 }
+
+func TestReaderManagerWaitForPartitionAssignment(t *testing.T) {
+	testCases := []struct {
+		name           string
+		sessionTimeout time.Duration
+	}{
+		{
+			name: "a cancelled sync returns its own error",
+		},
+		{
+			name:           "a cancelled sync with a session timeout does not blame the broker",
+			sessionTimeout: 30 * time.Minute,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := NewReaderManager(ReaderConfig{Membership: GroupMembership{SessionTimeout: tc.sessionTimeout}})
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+
+			err := manager.waitForPartitionAssignment(ctx)
+
+			require.ErrorIs(t, err, context.Canceled)
+			assert.NotContains(t, err.Error(), "group.max.session.timeout.ms")
+		})
+	}
+}

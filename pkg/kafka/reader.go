@@ -458,8 +458,9 @@ func (r *ReaderManager) waitForPartitionAssignment(ctx context.Context) error {
 	for {
 		select {
 		case <-joinCtx.Done():
-			// mo-olake: a broker whose group.max.session.timeout.ms is below the session timeout refuses the join
-			if r.config.Membership.SessionTimeout > 0 {
+			// mo-olake: a broker whose group.max.session.timeout.ms is below the session timeout refuses the join;
+			// only when the 2-minute wait itself ran out, a cancelled sync returns its own error
+			if ctx.Err() == nil && r.config.Membership.SessionTimeout > 0 {
 				return fmt.Errorf("consumer group did not stabilize within 2m (session timeout %s, check the broker's group.max.session.timeout.ms): %w", r.config.Membership.SessionTimeout, joinCtx.Err())
 			}
 			return joinCtx.Err()
