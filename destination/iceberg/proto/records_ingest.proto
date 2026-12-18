@@ -18,6 +18,8 @@ message IcebergPayload {
     GET_OR_CREATE_TABLE = 4;
     REFRESH_TABLE_SCHEMA = 5;
     CLOSE_SESSION = 6;
+    // Discards any uncommitted writer state staged in the session (used when a CDC TRUNCATE arrives mid-sync).
+    RESET_WRITER = 7;
   }
   
   PayloadType type = 1;
@@ -50,6 +52,9 @@ message IcebergPayload {
     DeleteMode delete_mode = 11;
     // Whether the catalog allows declaring identifier_field on the table; only equality deletes need it declared.
     bool declare_identifier_fields = 12;
+    // COMMIT: when true, atomically removes all pre-existing rows in the table before applying
+    // any files staged in this commit (CDC TRUNCATE TABLE).
+    bool truncate_table = 13;
   }
 
   message SchemaField {
@@ -213,6 +218,9 @@ message ArrowPayload {
     optional int64 base_snapshot_id = 7;
     // DELETION_VECTORS only.
     optional DeletionVectorBatch deletion_vectors = 8;
+    // REGISTER_AND_COMMIT: when true, atomically removes all pre-existing rows in the table before
+    // applying any files staged in this commit (CDC TRUNCATE TABLE).
+    bool truncate_table = 9;
   }
 
   Metadata metadata = 2;

@@ -39,6 +39,10 @@ type ArrowWriter struct {
 	// pendingVectors buffers positions per data file until a batch is worth sending. Only used under DeleteModeDeletionVector.
 	pendingVectors     map[string]*pendingVector
 	pendingVectorCount int
+	// truncated is set when a CDC TRUNCATE TABLE arrives in upsert mode: pre-truncate files/state
+	// are discarded and the Iceberg commit atomically clears all prior rows before applying post-truncate writes.
+	truncated   bool
+	sentVectors bool
 }
 
 // pendingVector is the positions to delete from one data file, plus the partition it's stamped with (the one being written, not necessarily the referenced file's). First writer to touch a path wins - a data file carries only one vector.
@@ -202,8 +206,9 @@ func (w *ArrowWriter) extract(ctx context.Context, records []types.RawRecord) er
 				// duplicate in this thread, equality deletes never apply within the same commit,
 				// so delete the previous occurrence by position (n-1 logic)
 				writer.positionalDeletes = append(writer.positionalDeletes, prev)
-			} else if recordOpType != "c" {
-				// first time, equality delete the committed prior version ("c" has none)
+			} else if recordOpType != "c" && !w.truncated {
+				// first time, equality delete the committed prior version ("c" has none;
+				// after a TRUNCATE, all committed prior versions are atomically cleared at commit)
 				writer.equalityDeletes = append(writer.equalityDeletes, recordOlakeID)
 			}
 			// track the latest position of olake_id for a later duplicate
@@ -249,6 +254,24 @@ func (w *ArrowWriter) indexRecord(writer *Writer, olakeID string, opType string,
 
 func (w *ArrowWriter) Write(ctx context.Context, records []types.RawRecord) error {
 	var err error
+
+	if w.upsertMode {
+		lastTruncIdx := -1
+		for idx, rec := range records {
+			if op, _ := rec.OlakeColumns[constants.OpType].(string); op == "t" {
+				lastTruncIdx = idx
+			}
+		}
+		if lastTruncIdx >= 0 {
+			if err := w.resetForTruncate(ctx); err != nil {
+				return fmt.Errorf("failed to reset arrow writer for truncate: %w", err)
+			}
+			records = records[lastTruncIdx+1:]
+			if len(records) == 0 {
+				return nil
+			}
+		}
+	}
 
 	if err := w.extract(ctx, records); err != nil {
 		return fmt.Errorf("failed to partition data: %w", err)
@@ -432,8 +455,9 @@ func (w *ArrowWriter) Close(ctx context.Context, finalMetadataState any) (err er
 	commitRequest := &proto.ArrowPayload{
 		Type: proto.ArrowPayload_REGISTER_AND_COMMIT,
 		Metadata: &proto.ArrowPayload_Metadata{
-			ThreadId:     w.options.ThreadID,
-			FileMetadata: orderedFiles,
+			ThreadId:      w.options.ThreadID,
+			FileMetadata:  orderedFiles,
+			TruncateTable: w.truncated,
 		},
 	}
 
@@ -464,14 +488,69 @@ func (w *ArrowWriter) Close(ctx context.Context, finalMetadataState any) (err er
 
 	// apply stream index if it exists
 	// and the committed snapshot id is not 0, can be 0 when there is external commits or there is no records to commit
-	if w.indexThread != nil && committedSnapshotID != nil && *committedSnapshotID != 0 {
+	if w.indexThread != nil {
 		batch := w.indexThread
 		w.indexThread = nil
-		if applyErr := w.options.TableIndex.Commit(batch, committedSnapshotID); applyErr != nil {
-			return fmt.Errorf("failed to apply stream index: %s", applyErr)
+		if committedSnapshotID != nil && *committedSnapshotID != 0 {
+			if batch.Truncated() {
+				if truncErr := w.options.TableIndex.Truncate(); truncErr != nil {
+					return fmt.Errorf("failed to truncate stream index: %s", truncErr)
+				}
+			}
+			if applyErr := w.options.TableIndex.Commit(batch, committedSnapshotID); applyErr != nil {
+				return fmt.Errorf("failed to apply stream index: %s", applyErr)
+			}
+		} else if batch.Truncated() {
+			if truncErr := w.options.TableIndex.Truncate(); truncErr != nil {
+				return fmt.Errorf("failed to truncate stream index: %s", truncErr)
+			}
 		}
 	}
 
+	return nil
+}
+
+// resetForTruncate discards all uncommitted pre-truncate writers, files, buffered vectors,
+// and thread-local index entries so only post-truncate writes survive into the atomic commit.
+func (w *ArrowWriter) resetForTruncate(ctx context.Context) error {
+	for _, writer := range w.writers {
+		if writer == nil {
+			continue
+		}
+		if writer.dataWriter != nil {
+			_ = writer.dataWriter.currentWriter.Close()
+		}
+		if writer.equalityDeleteWriter != nil {
+			_ = writer.equalityDeleteWriter.currentWriter.Close()
+		}
+		if writer.positionalDeleteWriter != nil {
+			_ = writer.positionalDeleteWriter.currentWriter.Close()
+		}
+	}
+	w.writers = make(map[string]*Writer)
+	w.createdFiles = make(map[string]*PartitionFiles)
+	w.pendingVectors = make(map[string]*pendingVector)
+	w.pendingVectorCount = 0
+
+	if w.sentVectors {
+		reqCtx, cancel := context.WithTimeout(ctx, constants.GRPCRequestTimeout)
+		defer cancel()
+		req := &proto.IcebergPayload{
+			Type: proto.IcebergPayload_RESET_WRITER,
+			Metadata: &proto.IcebergPayload_Metadata{
+				ThreadId: w.options.ThreadID,
+			},
+		}
+		if _, err := w.server.SendClientRequest(reqCtx, req); err != nil {
+			return fmt.Errorf("failed to reset server deletion vectors for truncate: %w", err)
+		}
+		w.sentVectors = false
+	}
+
+	if w.indexThread != nil {
+		w.indexThread.ResetForTruncate()
+	}
+	w.truncated = true
 	return nil
 }
 
@@ -688,6 +767,7 @@ func (w *ArrowWriter) sendPendingVectors(ctx context.Context) error {
 
 	w.pendingVectors = make(map[string]*pendingVector)
 	w.pendingVectorCount = 0
+	w.sentVectors = true
 	return nil
 }
 

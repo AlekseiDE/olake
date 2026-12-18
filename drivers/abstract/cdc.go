@@ -2,9 +2,11 @@ package abstract
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/datazip-inc/olake/constants"
@@ -146,8 +148,14 @@ func (a *AbstractDriver) streamChanges(mainCtx context.Context, pool *destinatio
 
 	finalMetadataState, err = a.driver.StreamChanges(cdcCtx, streamIndex, metadataStates, func(ctx context.Context, change CDCChange) error {
 		writer := writers[change.Stream.ID()]
+		var olakeID string
+		if change.Kind == "truncate" {
+			olakeID = truncateOlakeID(change)
+		} else {
+			olakeID = utils.GetKeysHash(change.Data, change.Stream.GetStream().SourceDefinedPrimaryKey.Array()...)
+		}
 		olakeColumns := map[string]any{
-			constants.OlakeID:        utils.GetKeysHash(change.Data, change.Stream.GetStream().SourceDefinedPrimaryKey.Array()...),
+			constants.OlakeID:        olakeID,
 			constants.OpType:         mapChangeKindToOperationType(change.Kind, dedupInserts[change.Stream.ID()], change.Stream),
 			constants.CdcTimestamp:   change.Timestamp,
 			constants.OlakeTimestamp: time.Now().UTC(),
@@ -167,11 +175,32 @@ func (a *AbstractDriver) streamChanges(mainCtx context.Context, pool *destinatio
 	return err
 }
 
-// mapInsertOpType returns the _op_type string for a CDC change.
+// truncateOlakeID builds a deterministic synthetic _olake_id for a CDC TRUNCATE marker row
+// so it never collides with business PK hashes and stays identical on crash-recovery replays.
+func truncateOlakeID(change CDCChange) string {
+	var b strings.Builder
+	b.WriteString("truncate|")
+	b.WriteString(change.Stream.ID())
+	b.WriteByte('|')
+	fmt.Fprintf(&b, "%d", change.Timestamp.UTC().UnixNano())
+	for _, k := range slices.Sorted(maps.Keys(change.ExtraColumns)) {
+		b.WriteByte('|')
+		b.WriteString(k)
+		b.WriteByte('=')
+		fmt.Fprintf(&b, "%v", change.ExtraColumns[k])
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return fmt.Sprintf("truncate:%x", sum[:12])
+}
+
+// mapChangeKindToOperationType returns the _op_type string for a CDC change.
 // Inserts emit "i" during the backfill overlap window (dedupInserts=true) and "c" otherwise.
 func mapChangeKindToOperationType(kind string, dedupInserts bool, stream types.StreamInterface) string {
-	if kind == "delete" {
+	switch kind {
+	case "delete":
 		return "d"
+	case "truncate":
+		return "t"
 	}
 	if stream.ResolveUpsertOp() {
 		return "u"

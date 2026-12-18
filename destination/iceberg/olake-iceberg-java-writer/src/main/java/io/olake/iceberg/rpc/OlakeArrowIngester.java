@@ -138,7 +138,7 @@ public class OlakeArrowIngester extends ArrowIngestServiceGrpc.ArrowIngestServic
 
                     Long baseSnapshotId = metadata.hasBaseSnapshotId() ? metadata.getBaseSnapshotId() : null;
                     long snapshotId = session.op.commitThread(threadId, metadata.getPayload(), session.icebergTable,
-                            baseSnapshotId);
+                            baseSnapshotId, metadata.getTruncateTable());
 
                     RecordIngest.ArrowIngestResponse.Builder response = RecordIngest.ArrowIngestResponse.newBuilder()
                             .setResult(String.format(

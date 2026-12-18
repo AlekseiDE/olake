@@ -139,6 +139,14 @@ public final class RecordIngest {
        * <code>CLOSE_SESSION = 6;</code>
        */
       CLOSE_SESSION(6),
+      /**
+       * <pre>
+       * Discards any uncommitted writer state staged in the session (used when a CDC TRUNCATE arrives mid-sync).
+       * </pre>
+       *
+       * <code>RESET_WRITER = 7;</code>
+       */
+      RESET_WRITER(7),
       UNRECOGNIZED(-1),
       ;
 
@@ -170,6 +178,14 @@ public final class RecordIngest {
        * <code>CLOSE_SESSION = 6;</code>
        */
       public static final int CLOSE_SESSION_VALUE = 6;
+      /**
+       * <pre>
+       * Discards any uncommitted writer state staged in the session (used when a CDC TRUNCATE arrives mid-sync).
+       * </pre>
+       *
+       * <code>RESET_WRITER = 7;</code>
+       */
+      public static final int RESET_WRITER_VALUE = 7;
 
 
       public final int getNumber() {
@@ -203,6 +219,7 @@ public final class RecordIngest {
           case 4: return GET_OR_CREATE_TABLE;
           case 5: return REFRESH_TABLE_SCHEMA;
           case 6: return CLOSE_SESSION;
+          case 7: return RESET_WRITER;
           default: return null;
         }
       }
@@ -575,6 +592,17 @@ public final class RecordIngest {
        * @return The declareIdentifierFields.
        */
       boolean getDeclareIdentifierFields();
+
+      /**
+       * <pre>
+       * COMMIT: when true, atomically removes all pre-existing rows in the table before applying
+       * any files staged in this commit (CDC TRUNCATE TABLE).
+       * </pre>
+       *
+       * <code>bool truncate_table = 13;</code>
+       * @return The truncateTable.
+       */
+      boolean getTruncateTable();
     }
     /**
      * Protobuf type {@code io.olake.iceberg.rpc.IcebergPayload.Metadata}
@@ -1000,6 +1028,22 @@ public final class RecordIngest {
         return declareIdentifierFields_;
       }
 
+      public static final int TRUNCATE_TABLE_FIELD_NUMBER = 13;
+      private boolean truncateTable_ = false;
+      /**
+       * <pre>
+       * COMMIT: when true, atomically removes all pre-existing rows in the table before applying
+       * any files staged in this commit (CDC TRUNCATE TABLE).
+       * </pre>
+       *
+       * <code>bool truncate_table = 13;</code>
+       * @return The truncateTable.
+       */
+      @java.lang.Override
+      public boolean getTruncateTable() {
+        return truncateTable_;
+      }
+
       private byte memoizedIsInitialized = -1;
       @java.lang.Override
       public final boolean isInitialized() {
@@ -1046,6 +1090,9 @@ public final class RecordIngest {
         }
         if (declareIdentifierFields_ != false) {
           output.writeBool(12, declareIdentifierFields_);
+        }
+        if (truncateTable_ != false) {
+          output.writeBool(13, truncateTable_);
         }
         getUnknownFields().writeTo(output);
       }
@@ -1095,6 +1142,10 @@ public final class RecordIngest {
           size += com.google.protobuf.CodedOutputStream
             .computeBoolSize(12, declareIdentifierFields_);
         }
+        if (truncateTable_ != false) {
+          size += com.google.protobuf.CodedOutputStream
+            .computeBoolSize(13, truncateTable_);
+        }
         size += getUnknownFields().getSerializedSize();
         memoizedSize = size;
         return size;
@@ -1137,6 +1188,8 @@ public final class RecordIngest {
         if (deleteMode_ != other.deleteMode_) return false;
         if (getDeclareIdentifierFields()
             != other.getDeclareIdentifierFields()) return false;
+        if (getTruncateTable()
+            != other.getTruncateTable()) return false;
         if (!getUnknownFields().equals(other.getUnknownFields())) return false;
         return true;
       }
@@ -1181,6 +1234,9 @@ public final class RecordIngest {
         hash = (37 * hash) + DECLARE_IDENTIFIER_FIELDS_FIELD_NUMBER;
         hash = (53 * hash) + com.google.protobuf.Internal.hashBoolean(
             getDeclareIdentifierFields());
+        hash = (37 * hash) + TRUNCATE_TABLE_FIELD_NUMBER;
+        hash = (53 * hash) + com.google.protobuf.Internal.hashBoolean(
+            getTruncateTable());
         hash = (29 * hash) + getUnknownFields().hashCode();
         memoizedHashCode = hash;
         return hash;
@@ -1335,6 +1391,7 @@ public final class RecordIngest {
           baseSnapshotId_ = 0L;
           deleteMode_ = 0;
           declareIdentifierFields_ = false;
+          truncateTable_ = false;
           return this;
         }
 
@@ -1419,6 +1476,9 @@ public final class RecordIngest {
           }
           if (((from_bitField0_ & 0x00000400) != 0)) {
             result.declareIdentifierFields_ = declareIdentifierFields_;
+          }
+          if (((from_bitField0_ & 0x00000800) != 0)) {
+            result.truncateTable_ = truncateTable_;
           }
           result.bitField0_ |= to_bitField0_;
         }
@@ -1556,6 +1616,9 @@ public final class RecordIngest {
           if (other.getDeclareIdentifierFields() != false) {
             setDeclareIdentifierFields(other.getDeclareIdentifierFields());
           }
+          if (other.getTruncateTable() != false) {
+            setTruncateTable(other.getTruncateTable());
+          }
           this.mergeUnknownFields(other.getUnknownFields());
           onChanged();
           return this;
@@ -1653,6 +1716,11 @@ public final class RecordIngest {
                   bitField0_ |= 0x00000400;
                   break;
                 } // case 96
+                case 104: {
+                  truncateTable_ = input.readBool();
+                  bitField0_ |= 0x00000800;
+                  break;
+                } // case 104
                 default: {
                   if (!super.parseUnknownField(input, extensionRegistry, tag)) {
                     done = true; // was an endgroup tag
@@ -2756,6 +2824,53 @@ public final class RecordIngest {
         public Builder clearDeclareIdentifierFields() {
           bitField0_ = (bitField0_ & ~0x00000400);
           declareIdentifierFields_ = false;
+          onChanged();
+          return this;
+        }
+
+        private boolean truncateTable_ ;
+        /**
+         * <pre>
+         * COMMIT: when true, atomically removes all pre-existing rows in the table before applying
+         * any files staged in this commit (CDC TRUNCATE TABLE).
+         * </pre>
+         *
+         * <code>bool truncate_table = 13;</code>
+         * @return The truncateTable.
+         */
+        @java.lang.Override
+        public boolean getTruncateTable() {
+          return truncateTable_;
+        }
+        /**
+         * <pre>
+         * COMMIT: when true, atomically removes all pre-existing rows in the table before applying
+         * any files staged in this commit (CDC TRUNCATE TABLE).
+         * </pre>
+         *
+         * <code>bool truncate_table = 13;</code>
+         * @param value The truncateTable to set.
+         * @return This builder for chaining.
+         */
+        public Builder setTruncateTable(boolean value) {
+
+          truncateTable_ = value;
+          bitField0_ |= 0x00000800;
+          onChanged();
+          return this;
+        }
+        /**
+         * <pre>
+         * COMMIT: when true, atomically removes all pre-existing rows in the table before applying
+         * any files staged in this commit (CDC TRUNCATE TABLE).
+         * </pre>
+         *
+         * <code>bool truncate_table = 13;</code>
+         * @return This builder for chaining.
+         */
+        public Builder clearTruncateTable() {
+          bitField0_ = (bitField0_ & ~0x00000800);
+          truncateTable_ = false;
           onChanged();
           return this;
         }
@@ -16753,6 +16868,17 @@ public final class RecordIngest {
        * <code>optional .io.olake.iceberg.rpc.ArrowPayload.DeletionVectorBatch deletion_vectors = 8;</code>
        */
       io.olake.iceberg.rpc.RecordIngest.ArrowPayload.DeletionVectorBatchOrBuilder getDeletionVectorsOrBuilder();
+
+      /**
+       * <pre>
+       * REGISTER_AND_COMMIT: when true, atomically removes all pre-existing rows in the table before
+       * applying any files staged in this commit (CDC TRUNCATE TABLE).
+       * </pre>
+       *
+       * <code>bool truncate_table = 9;</code>
+       * @return The truncateTable.
+       */
+      boolean getTruncateTable();
     }
     /**
      * Protobuf type {@code io.olake.iceberg.rpc.ArrowPayload.Metadata}
@@ -17045,6 +17171,22 @@ public final class RecordIngest {
         return deletionVectors_ == null ? io.olake.iceberg.rpc.RecordIngest.ArrowPayload.DeletionVectorBatch.getDefaultInstance() : deletionVectors_;
       }
 
+      public static final int TRUNCATE_TABLE_FIELD_NUMBER = 9;
+      private boolean truncateTable_ = false;
+      /**
+       * <pre>
+       * REGISTER_AND_COMMIT: when true, atomically removes all pre-existing rows in the table before
+       * applying any files staged in this commit (CDC TRUNCATE TABLE).
+       * </pre>
+       *
+       * <code>bool truncate_table = 9;</code>
+       * @return The truncateTable.
+       */
+      @java.lang.Override
+      public boolean getTruncateTable() {
+        return truncateTable_;
+      }
+
       private byte memoizedIsInitialized = -1;
       @java.lang.Override
       public final boolean isInitialized() {
@@ -17080,6 +17222,9 @@ public final class RecordIngest {
         if (((bitField0_ & 0x00000004) != 0)) {
           output.writeMessage(8, getDeletionVectors());
         }
+        if (truncateTable_ != false) {
+          output.writeBool(9, truncateTable_);
+        }
         getUnknownFields().writeTo(output);
       }
 
@@ -17113,6 +17258,10 @@ public final class RecordIngest {
         if (((bitField0_ & 0x00000004) != 0)) {
           size += com.google.protobuf.CodedOutputStream
             .computeMessageSize(8, getDeletionVectors());
+        }
+        if (truncateTable_ != false) {
+          size += com.google.protobuf.CodedOutputStream
+            .computeBoolSize(9, truncateTable_);
         }
         size += getUnknownFields().getSerializedSize();
         memoizedSize = size;
@@ -17152,6 +17301,8 @@ public final class RecordIngest {
           if (!getDeletionVectors()
               .equals(other.getDeletionVectors())) return false;
         }
+        if (getTruncateTable()
+            != other.getTruncateTable()) return false;
         if (!getUnknownFields().equals(other.getUnknownFields())) return false;
         return true;
       }
@@ -17186,6 +17337,9 @@ public final class RecordIngest {
           hash = (37 * hash) + DELETION_VECTORS_FIELD_NUMBER;
           hash = (53 * hash) + getDeletionVectors().hashCode();
         }
+        hash = (37 * hash) + TRUNCATE_TABLE_FIELD_NUMBER;
+        hash = (53 * hash) + com.google.protobuf.Internal.hashBoolean(
+            getTruncateTable());
         hash = (29 * hash) + getUnknownFields().hashCode();
         memoizedHashCode = hash;
         return hash;
@@ -17346,6 +17500,7 @@ public final class RecordIngest {
             deletionVectorsBuilder_.dispose();
             deletionVectorsBuilder_ = null;
           }
+          truncateTable_ = false;
           return this;
         }
 
@@ -17417,6 +17572,9 @@ public final class RecordIngest {
                 ? deletionVectors_
                 : deletionVectorsBuilder_.build();
             to_bitField0_ |= 0x00000004;
+          }
+          if (((from_bitField0_ & 0x00000080) != 0)) {
+            result.truncateTable_ = truncateTable_;
           }
           result.bitField0_ |= to_bitField0_;
         }
@@ -17515,6 +17673,9 @@ public final class RecordIngest {
           if (other.hasDeletionVectors()) {
             mergeDeletionVectors(other.getDeletionVectors());
           }
+          if (other.getTruncateTable() != false) {
+            setTruncateTable(other.getTruncateTable());
+          }
           this.mergeUnknownFields(other.getUnknownFields());
           onChanged();
           return this;
@@ -17588,6 +17749,11 @@ public final class RecordIngest {
                   bitField0_ |= 0x00000040;
                   break;
                 } // case 66
+                case 72: {
+                  truncateTable_ = input.readBool();
+                  bitField0_ |= 0x00000080;
+                  break;
+                } // case 72
                 default: {
                   if (!super.parseUnknownField(input, extensionRegistry, tag)) {
                     done = true; // was an endgroup tag
@@ -18397,6 +18563,53 @@ public final class RecordIngest {
             deletionVectors_ = null;
           }
           return deletionVectorsBuilder_;
+        }
+
+        private boolean truncateTable_ ;
+        /**
+         * <pre>
+         * REGISTER_AND_COMMIT: when true, atomically removes all pre-existing rows in the table before
+         * applying any files staged in this commit (CDC TRUNCATE TABLE).
+         * </pre>
+         *
+         * <code>bool truncate_table = 9;</code>
+         * @return The truncateTable.
+         */
+        @java.lang.Override
+        public boolean getTruncateTable() {
+          return truncateTable_;
+        }
+        /**
+         * <pre>
+         * REGISTER_AND_COMMIT: when true, atomically removes all pre-existing rows in the table before
+         * applying any files staged in this commit (CDC TRUNCATE TABLE).
+         * </pre>
+         *
+         * <code>bool truncate_table = 9;</code>
+         * @param value The truncateTable to set.
+         * @return This builder for chaining.
+         */
+        public Builder setTruncateTable(boolean value) {
+
+          truncateTable_ = value;
+          bitField0_ |= 0x00000080;
+          onChanged();
+          return this;
+        }
+        /**
+         * <pre>
+         * REGISTER_AND_COMMIT: when true, atomically removes all pre-existing rows in the table before
+         * applying any files staged in this commit (CDC TRUNCATE TABLE).
+         * </pre>
+         *
+         * <code>bool truncate_table = 9;</code>
+         * @return This builder for chaining.
+         */
+        public Builder clearTruncateTable() {
+          bitField0_ = (bitField0_ & ~0x00000080);
+          truncateTable_ = false;
+          onChanged();
+          return this;
         }
         @java.lang.Override
         public final Builder setUnknownFields(
@@ -28653,12 +28866,12 @@ io.olake.iceberg.rpc.RecordIngest.IcebergPayload.IceRecord.FieldValue defaultVal
   static {
     java.lang.String[] descriptorData = {
       "\n\023record_ingest.proto\022\024io.olake.iceberg." +
-      "rpc\"\240\013\n\016IcebergPayload\022>\n\004type\030\001 \001(\01620.i" +
+      "rpc\"\312\013\n\016IcebergPayload\022>\n\004type\030\001 \001(\01620.i" +
       "o.olake.iceberg.rpc.IcebergPayload.Paylo" +
       "adType\022?\n\010metadata\030\002 \001(\0132-.io.olake.iceb" +
       "erg.rpc.IcebergPayload.Metadata\022?\n\007recor" +
       "ds\030\003 \003(\0132..io.olake.iceberg.rpc.IcebergP" +
-      "ayload.IceRecord\032\314\003\n\010Metadata\022\027\n\017dest_ta" +
+      "ayload.IceRecord\032\344\003\n\010Metadata\022\027\n\017dest_ta" +
       "ble_name\030\001 \001(\t\022\021\n\tthread_id\030\002 \001(\t\022\035\n\020ide" +
       "ntifier_field\030\003 \001(\tH\000\210\001\001\022@\n\006schema\030\004 \003(\013" +
       "20.io.olake.iceberg.rpc.IcebergPayload.S" +
@@ -28668,118 +28881,120 @@ io.olake.iceberg.rpc.RecordIngest.IcebergPayload.IceRecord.FieldValue defaultVal
       "ayload.PartitionField\022\035\n\020base_snapshot_i" +
       "d\030\n \001(\003H\001\210\001\001\022D\n\013delete_mode\030\013 \001(\0162/.io.o" +
       "lake.iceberg.rpc.IcebergPayload.DeleteMo" +
-      "de\022!\n\031declare_identifier_fields\030\014 \001(\010B\023\n" +
-      "\021_identifier_fieldB\023\n\021_base_snapshot_id\032" +
-      ",\n\013SchemaField\022\020\n\010ice_type\030\001 \001(\t\022\013\n\003key\030" +
-      "\002 \001(\t\0322\n\016PartitionField\022\r\n\005field\030\001 \001(\t\022\021" +
-      "\n\ttransform\030\002 \001(\t\032\210\003\n\tIceRecord\022I\n\006field" +
-      "s\030\001 \003(\01329.io.olake.iceberg.rpc.IcebergPa" +
-      "yload.IceRecord.FieldValue\022\023\n\013record_typ" +
-      "e\030\002 \001(\t\022\035\n\020delete_file_path\030\003 \001(\tH\000\210\001\001\022\034" +
-      "\n\017delete_position\030\004 \001(\003H\001\210\001\001\032\264\001\n\nFieldVa" +
-      "lue\022\026\n\014string_value\030\001 \001(\tH\000\022\023\n\tint_value" +
-      "\030\002 \001(\005H\000\022\024\n\nlong_value\030\003 \001(\003H\000\022\025\n\013float_" +
-      "value\030\004 \001(\002H\000\022\026\n\014double_value\030\005 \001(\001H\000\022\024\n" +
-      "\nbool_value\030\006 \001(\010H\000\022\025\n\013bytes_value\030\007 \001(\014" +
-      "H\000B\007\n\005valueB\023\n\021_delete_file_pathB\022\n\020_del" +
-      "ete_position\"\217\001\n\013PayloadType\022\013\n\007RECORDS\020" +
-      "\000\022\n\n\006COMMIT\020\001\022\021\n\rEVOLVE_SCHEMA\020\002\022\016\n\nDROP" +
-      "_TABLE\020\003\022\027\n\023GET_OR_CREATE_TABLE\020\004\022\030\n\024REF" +
-      "RESH_TABLE_SCHEMA\020\005\022\021\n\rCLOSE_SESSION\020\006\"~" +
-      "\n\nDeleteMode\022\033\n\027DELETE_MODE_UNSPECIFIED\020" +
-      "\000\022\030\n\024DELETE_MODE_EQUALITY\020\001\022\030\n\024DELETE_MO" +
-      "DE_POSITION\020\002\022\037\n\033DELETE_MODE_DELETION_VE" +
-      "CTOR\020\003\"\306\001\n\024RecordIngestResponse\022\016\n\006resul" +
-      "t\030\001 \001(\t\022\017\n\007success\030\002 \001(\010\022\027\n\017olake_2pc_st" +
-      "ate\030\003 \001(\t\022\023\n\013snapshot_id\030\004 \001(\003\022\034\n\024has_eq" +
-      "uality_deletes\030\005 \001(\010\022A\n\022file_position_ma" +
-      "ps\030\006 \003(\0132%.io.olake.iceberg.rpc.FilePosi" +
-      "tionMap\"\252\001\n\017FilePositionMap\022\021\n\tfile_path" +
-      "\030\001 \001(\t\022;\n\006ranges\030\002 \003(\0132+.io.olake.iceber" +
-      "g.rpc.FilePositionMap.Range\032G\n\005Range\022\027\n\017" +
-      "batch_start_idx\030\001 \001(\005\022\026\n\016start_position\030" +
-      "\002 \001(\003\022\r\n\005count\030\003 \001(\005\"\266\n\n\014ArrowPayload\022<\n" +
-      "\004type\030\001 \001(\0162..io.olake.iceberg.rpc.Arrow" +
-      "Payload.PayloadType\022=\n\010metadata\030\002 \001(\0132+." +
-      "io.olake.iceberg.rpc.ArrowPayload.Metada" +
-      "ta\032\370\002\n\014FileMetadata\022\021\n\tfile_type\030\001 \001(\t\022\021" +
-      "\n\tfile_path\030\002 \001(\t\022\024\n\014record_count\030\003 \001(\003\022" +
-      "X\n\020partition_values\030\005 \003(\0132>.io.olake.ice" +
-      "berg.rpc.ArrowPayload.FileMetadata.Parti" +
-      "tionValue\032\321\001\n\016PartitionValue\022\023\n\tint_valu" +
-      "e\030\001 \001(\005H\000\022\024\n\nlong_value\030\002 \001(\003H\000\022\026\n\014strin" +
-      "g_value\030\003 \001(\tH\000\022\025\n\013float_value\030\004 \001(\002H\000\022\026" +
-      "\n\014double_value\030\005 \001(\001H\000\022\024\n\nbool_value\030\006 \001" +
-      "(\010H\000\022\025\n\013bytes_value\030\007 \001(\014H\000\022\027\n\rdecimal_v" +
-      "alue\030\010 \001(\tH\000B\007\n\005value\0329\n\021FileUploadReque" +
-      "st\022\021\n\tfile_data\030\001 \001(\014\022\021\n\tfile_path\030\002 \001(\t" +
-      "\032\363\001\n\023DeletionVectorBatch\022M\n\007entries\030\001 \003(" +
-      "\0132<.io.olake.iceberg.rpc.ArrowPayload.De" +
-      "letionVectorBatch.Entry\032\214\001\n\005Entry\022\026\n\016dat" +
-      "a_file_path\030\001 \001(\t\022\021\n\tpositions\030\002 \003(\003\022X\n\020" +
-      "partition_values\030\003 \003(\0132>.io.olake.iceber" +
-      "g.rpc.ArrowPayload.FileMetadata.Partitio" +
-      "nValue\032\217\003\n\010Metadata\022\027\n\017dest_table_name\030\001" +
-      " \001(\t\022\021\n\tthread_id\030\002 \001(\t\022F\n\rfile_metadata" +
-      "\030\003 \003(\0132/.io.olake.iceberg.rpc.ArrowPaylo" +
-      "ad.FileMetadata\022N\n\013file_upload\030\004 \001(\01324.i" +
-      "o.olake.iceberg.rpc.ArrowPayload.FileUpl" +
-      "oadRequestH\000\210\001\001\022\017\n\007payload\030\006 \001(\t\022\035\n\020base" +
-      "_snapshot_id\030\007 \001(\003H\001\210\001\001\022U\n\020deletion_vect" +
-      "ors\030\010 \001(\01326.io.olake.iceberg.rpc.ArrowPa" +
-      "yload.DeletionVectorBatchH\002\210\001\001B\016\n\014_file_" +
-      "uploadB\023\n\021_base_snapshot_idB\023\n\021_deletion" +
-      "_vectors\"k\n\013PayloadType\022\017\n\013UPLOAD_FILE\020\000" +
-      "\022\027\n\023REGISTER_AND_COMMIT\020\001\022\016\n\nJSONSCHEMA\020" +
-      "\002\022\014\n\010FILEPATH\020\003\022\024\n\020DELETION_VECTORS\020\004\"\335\001" +
-      "\n\023ArrowIngestResponse\022\016\n\006result\030\001 \001(\t\022U\n" +
-      "\016icebergSchemas\030\002 \003(\0132=.io.olake.iceberg" +
-      ".rpc.ArrowIngestResponse.IcebergSchemasE" +
-      "ntry\022\030\n\013snapshot_id\030\003 \001(\003H\000\210\001\001\0325\n\023Iceber" +
-      "gSchemasEntry\022\013\n\003key\030\001 \001(\t\022\r\n\005value\030\002 \001(" +
-      "\t:\0028\001B\016\n\014_snapshot_id\"^\n\025TableIndexScanR" +
-      "equest\022\021\n\tthread_id\030\001 \001(\t\022\035\n\020from_snapsh" +
-      "ot_id\030\002 \001(\003H\000\210\001\001B\023\n\021_from_snapshot_id\"\254\001" +
-      "\n\023TableIndexScanBatch\022@\n\007entries\030\001 \003(\0132/" +
-      ".io.olake.iceberg.rpc.TableIndexScanBatc" +
-      "h.Entry\022\023\n\013snapshot_id\030\002 \001(\003\032>\n\005Entry\022\020\n" +
-      "\010olake_id\030\001 \001(\t\022\021\n\tfile_path\030\002 \001(\t\022\020\n\010po" +
-      "sition\030\003 \001(\003\"x\n\035MigrateEqualityDeletesRe" +
-      "quest\022\021\n\tthread_id\030\001 \001(\t\022D\n\013target_mode\030" +
-      "\002 \001(\0162/.io.olake.iceberg.rpc.IcebergPayl" +
-      "oad.DeleteMode\"y\n\036MigrateEqualityDeletes" +
-      "Response\022\023\n\013snapshot_id\030\001 \001(\003\022\036\n\026rewritt" +
-      "en_delete_files\030\002 \001(\003\022\"\n\032positional_dele" +
-      "tes_written\030\003 \001(\003\"\370\001\n\017ReadRowsRequest\022\021\n" +
-      "\tthread_id\030\001 \001(\t\022=\n\005files\030\002 \003(\0132..io.ola" +
-      "ke.iceberg.rpc.ReadRowsRequest.FileRows\022" +
-      "\021\n\tmax_bytes\030\003 \001(\003\032(\n\003Row\022\020\n\010position\030\001 " +
-      "\001(\003\022\017\n\007columns\030\002 \003(\t\032V\n\010FileRows\022\021\n\tfile" +
-      "_path\030\001 \001(\t\0227\n\004rows\030\002 \003(\0132).io.olake.ice" +
-      "berg.rpc.ReadRowsRequest.Row\"\242\002\n\rReadRow" +
-      "sBatch\0225\n\004rows\030\001 \003(\0132\'.io.olake.iceberg." +
-      "rpc.ReadRowsBatch.Row\032\331\001\n\003Row\022\021\n\tfile_pa" +
-      "th\030\001 \001(\t\022\020\n\010position\030\002 \001(\003\022C\n\006values\030\003 \003" +
-      "(\01323.io.olake.iceberg.rpc.ReadRowsBatch." +
-      "Row.ValuesEntry\032h\n\013ValuesEntry\022\013\n\003key\030\001 " +
-      "\001(\t\022H\n\005value\030\002 \001(\01329.io.olake.iceberg.rp" +
-      "c.IcebergPayload.IceRecord.FieldValue:\0028" +
-      "\0012v\n\023RecordIngestService\022_\n\013SendRecords\022" +
-      "$.io.olake.iceberg.rpc.IcebergPayload\032*." +
-      "io.olake.iceberg.rpc.RecordIngestRespons" +
-      "e2q\n\022ArrowIngestService\022[\n\nIcebergAPI\022\"." +
-      "io.olake.iceberg.rpc.ArrowPayload\032).io.o" +
-      "lake.iceberg.rpc.ArrowIngestResponse2\345\002\n" +
-      "\021TableIndexService\022p\n\024ScanTableForIndexi" +
-      "ng\022+.io.olake.iceberg.rpc.TableIndexScan" +
-      "Request\032).io.olake.iceberg.rpc.TableInde" +
-      "xScanBatch0\001\022\203\001\n\026MigrateEqualityDeletes\022" +
-      "3.io.olake.iceberg.rpc.MigrateEqualityDe" +
-      "letesRequest\0324.io.olake.iceberg.rpc.Migr" +
-      "ateEqualityDeletesResponse\022X\n\010ReadRows\022%" +
-      ".io.olake.iceberg.rpc.ReadRowsRequest\032#." +
-      "io.olake.iceberg.rpc.ReadRowsBatch0\001B\035B\014" +
-      "RecordIngestZ\riceberg/protob\006proto3"
+      "de\022!\n\031declare_identifier_fields\030\014 \001(\010\022\026\n" +
+      "\016truncate_table\030\r \001(\010B\023\n\021_identifier_fie" +
+      "ldB\023\n\021_base_snapshot_id\032,\n\013SchemaField\022\020" +
+      "\n\010ice_type\030\001 \001(\t\022\013\n\003key\030\002 \001(\t\0322\n\016Partiti" +
+      "onField\022\r\n\005field\030\001 \001(\t\022\021\n\ttransform\030\002 \001(" +
+      "\t\032\210\003\n\tIceRecord\022I\n\006fields\030\001 \003(\01329.io.ola" +
+      "ke.iceberg.rpc.IcebergPayload.IceRecord." +
+      "FieldValue\022\023\n\013record_type\030\002 \001(\t\022\035\n\020delet" +
+      "e_file_path\030\003 \001(\tH\000\210\001\001\022\034\n\017delete_positio" +
+      "n\030\004 \001(\003H\001\210\001\001\032\264\001\n\nFieldValue\022\026\n\014string_va" +
+      "lue\030\001 \001(\tH\000\022\023\n\tint_value\030\002 \001(\005H\000\022\024\n\nlong" +
+      "_value\030\003 \001(\003H\000\022\025\n\013float_value\030\004 \001(\002H\000\022\026\n" +
+      "\014double_value\030\005 \001(\001H\000\022\024\n\nbool_value\030\006 \001(" +
+      "\010H\000\022\025\n\013bytes_value\030\007 \001(\014H\000B\007\n\005valueB\023\n\021_" +
+      "delete_file_pathB\022\n\020_delete_position\"\241\001\n" +
+      "\013PayloadType\022\013\n\007RECORDS\020\000\022\n\n\006COMMIT\020\001\022\021\n" +
+      "\rEVOLVE_SCHEMA\020\002\022\016\n\nDROP_TABLE\020\003\022\027\n\023GET_" +
+      "OR_CREATE_TABLE\020\004\022\030\n\024REFRESH_TABLE_SCHEM" +
+      "A\020\005\022\021\n\rCLOSE_SESSION\020\006\022\020\n\014RESET_WRITER\020\007" +
+      "\"~\n\nDeleteMode\022\033\n\027DELETE_MODE_UNSPECIFIE" +
+      "D\020\000\022\030\n\024DELETE_MODE_EQUALITY\020\001\022\030\n\024DELETE_" +
+      "MODE_POSITION\020\002\022\037\n\033DELETE_MODE_DELETION_" +
+      "VECTOR\020\003\"\306\001\n\024RecordIngestResponse\022\016\n\006res" +
+      "ult\030\001 \001(\t\022\017\n\007success\030\002 \001(\010\022\027\n\017olake_2pc_" +
+      "state\030\003 \001(\t\022\023\n\013snapshot_id\030\004 \001(\003\022\034\n\024has_" +
+      "equality_deletes\030\005 \001(\010\022A\n\022file_position_" +
+      "maps\030\006 \003(\0132%.io.olake.iceberg.rpc.FilePo" +
+      "sitionMap\"\252\001\n\017FilePositionMap\022\021\n\tfile_pa" +
+      "th\030\001 \001(\t\022;\n\006ranges\030\002 \003(\0132+.io.olake.iceb" +
+      "erg.rpc.FilePositionMap.Range\032G\n\005Range\022\027" +
+      "\n\017batch_start_idx\030\001 \001(\005\022\026\n\016start_positio" +
+      "n\030\002 \001(\003\022\r\n\005count\030\003 \001(\005\"\316\n\n\014ArrowPayload\022" +
+      "<\n\004type\030\001 \001(\0162..io.olake.iceberg.rpc.Arr" +
+      "owPayload.PayloadType\022=\n\010metadata\030\002 \001(\0132" +
+      "+.io.olake.iceberg.rpc.ArrowPayload.Meta" +
+      "data\032\370\002\n\014FileMetadata\022\021\n\tfile_type\030\001 \001(\t" +
+      "\022\021\n\tfile_path\030\002 \001(\t\022\024\n\014record_count\030\003 \001(" +
+      "\003\022X\n\020partition_values\030\005 \003(\0132>.io.olake.i" +
+      "ceberg.rpc.ArrowPayload.FileMetadata.Par" +
+      "titionValue\032\321\001\n\016PartitionValue\022\023\n\tint_va" +
+      "lue\030\001 \001(\005H\000\022\024\n\nlong_value\030\002 \001(\003H\000\022\026\n\014str" +
+      "ing_value\030\003 \001(\tH\000\022\025\n\013float_value\030\004 \001(\002H\000" +
+      "\022\026\n\014double_value\030\005 \001(\001H\000\022\024\n\nbool_value\030\006" +
+      " \001(\010H\000\022\025\n\013bytes_value\030\007 \001(\014H\000\022\027\n\rdecimal" +
+      "_value\030\010 \001(\tH\000B\007\n\005value\0329\n\021FileUploadReq" +
+      "uest\022\021\n\tfile_data\030\001 \001(\014\022\021\n\tfile_path\030\002 \001" +
+      "(\t\032\363\001\n\023DeletionVectorBatch\022M\n\007entries\030\001 " +
+      "\003(\0132<.io.olake.iceberg.rpc.ArrowPayload." +
+      "DeletionVectorBatch.Entry\032\214\001\n\005Entry\022\026\n\016d" +
+      "ata_file_path\030\001 \001(\t\022\021\n\tpositions\030\002 \003(\003\022X" +
+      "\n\020partition_values\030\003 \003(\0132>.io.olake.iceb" +
+      "erg.rpc.ArrowPayload.FileMetadata.Partit" +
+      "ionValue\032\247\003\n\010Metadata\022\027\n\017dest_table_name" +
+      "\030\001 \001(\t\022\021\n\tthread_id\030\002 \001(\t\022F\n\rfile_metada" +
+      "ta\030\003 \003(\0132/.io.olake.iceberg.rpc.ArrowPay" +
+      "load.FileMetadata\022N\n\013file_upload\030\004 \001(\01324" +
+      ".io.olake.iceberg.rpc.ArrowPayload.FileU" +
+      "ploadRequestH\000\210\001\001\022\017\n\007payload\030\006 \001(\t\022\035\n\020ba" +
+      "se_snapshot_id\030\007 \001(\003H\001\210\001\001\022U\n\020deletion_ve" +
+      "ctors\030\010 \001(\01326.io.olake.iceberg.rpc.Arrow" +
+      "Payload.DeletionVectorBatchH\002\210\001\001\022\026\n\016trun" +
+      "cate_table\030\t \001(\010B\016\n\014_file_uploadB\023\n\021_bas" +
+      "e_snapshot_idB\023\n\021_deletion_vectors\"k\n\013Pa" +
+      "yloadType\022\017\n\013UPLOAD_FILE\020\000\022\027\n\023REGISTER_A" +
+      "ND_COMMIT\020\001\022\016\n\nJSONSCHEMA\020\002\022\014\n\010FILEPATH\020" +
+      "\003\022\024\n\020DELETION_VECTORS\020\004\"\335\001\n\023ArrowIngestR" +
+      "esponse\022\016\n\006result\030\001 \001(\t\022U\n\016icebergSchema" +
+      "s\030\002 \003(\0132=.io.olake.iceberg.rpc.ArrowInge" +
+      "stResponse.IcebergSchemasEntry\022\030\n\013snapsh" +
+      "ot_id\030\003 \001(\003H\000\210\001\001\0325\n\023IcebergSchemasEntry\022" +
+      "\013\n\003key\030\001 \001(\t\022\r\n\005value\030\002 \001(\t:\0028\001B\016\n\014_snap" +
+      "shot_id\"^\n\025TableIndexScanRequest\022\021\n\tthre" +
+      "ad_id\030\001 \001(\t\022\035\n\020from_snapshot_id\030\002 \001(\003H\000\210" +
+      "\001\001B\023\n\021_from_snapshot_id\"\254\001\n\023TableIndexSc" +
+      "anBatch\022@\n\007entries\030\001 \003(\0132/.io.olake.iceb" +
+      "erg.rpc.TableIndexScanBatch.Entry\022\023\n\013sna" +
+      "pshot_id\030\002 \001(\003\032>\n\005Entry\022\020\n\010olake_id\030\001 \001(" +
+      "\t\022\021\n\tfile_path\030\002 \001(\t\022\020\n\010position\030\003 \001(\003\"x" +
+      "\n\035MigrateEqualityDeletesRequest\022\021\n\tthrea" +
+      "d_id\030\001 \001(\t\022D\n\013target_mode\030\002 \001(\0162/.io.ola" +
+      "ke.iceberg.rpc.IcebergPayload.DeleteMode" +
+      "\"y\n\036MigrateEqualityDeletesResponse\022\023\n\013sn" +
+      "apshot_id\030\001 \001(\003\022\036\n\026rewritten_delete_file" +
+      "s\030\002 \001(\003\022\"\n\032positional_deletes_written\030\003 " +
+      "\001(\003\"\370\001\n\017ReadRowsRequest\022\021\n\tthread_id\030\001 \001" +
+      "(\t\022=\n\005files\030\002 \003(\0132..io.olake.iceberg.rpc" +
+      ".ReadRowsRequest.FileRows\022\021\n\tmax_bytes\030\003" +
+      " \001(\003\032(\n\003Row\022\020\n\010position\030\001 \001(\003\022\017\n\007columns" +
+      "\030\002 \003(\t\032V\n\010FileRows\022\021\n\tfile_path\030\001 \001(\t\0227\n" +
+      "\004rows\030\002 \003(\0132).io.olake.iceberg.rpc.ReadR" +
+      "owsRequest.Row\"\242\002\n\rReadRowsBatch\0225\n\004rows" +
+      "\030\001 \003(\0132\'.io.olake.iceberg.rpc.ReadRowsBa" +
+      "tch.Row\032\331\001\n\003Row\022\021\n\tfile_path\030\001 \001(\t\022\020\n\010po" +
+      "sition\030\002 \001(\003\022C\n\006values\030\003 \003(\01323.io.olake." +
+      "iceberg.rpc.ReadRowsBatch.Row.ValuesEntr" +
+      "y\032h\n\013ValuesEntry\022\013\n\003key\030\001 \001(\t\022H\n\005value\030\002" +
+      " \001(\01329.io.olake.iceberg.rpc.IcebergPaylo" +
+      "ad.IceRecord.FieldValue:\0028\0012v\n\023RecordIng" +
+      "estService\022_\n\013SendRecords\022$.io.olake.ice" +
+      "berg.rpc.IcebergPayload\032*.io.olake.icebe" +
+      "rg.rpc.RecordIngestResponse2q\n\022ArrowInge" +
+      "stService\022[\n\nIcebergAPI\022\".io.olake.icebe" +
+      "rg.rpc.ArrowPayload\032).io.olake.iceberg.r" +
+      "pc.ArrowIngestResponse2\345\002\n\021TableIndexSer" +
+      "vice\022p\n\024ScanTableForIndexing\022+.io.olake." +
+      "iceberg.rpc.TableIndexScanRequest\032).io.o" +
+      "lake.iceberg.rpc.TableIndexScanBatch0\001\022\203" +
+      "\001\n\026MigrateEqualityDeletes\0223.io.olake.ice" +
+      "berg.rpc.MigrateEqualityDeletesRequest\0324" +
+      ".io.olake.iceberg.rpc.MigrateEqualityDel" +
+      "etesResponse\022X\n\010ReadRows\022%.io.olake.iceb" +
+      "erg.rpc.ReadRowsRequest\032#.io.olake.icebe" +
+      "rg.rpc.ReadRowsBatch0\001B\035B\014RecordIngestZ\r" +
+      "iceberg/protob\006proto3"
     };
     descriptor = com.google.protobuf.Descriptors.FileDescriptor
       .internalBuildGeneratedFileFrom(descriptorData,
@@ -28796,7 +29011,7 @@ io.olake.iceberg.rpc.RecordIngest.IcebergPayload.IceRecord.FieldValue defaultVal
     internal_static_io_olake_iceberg_rpc_IcebergPayload_Metadata_fieldAccessorTable = new
       com.google.protobuf.GeneratedMessageV3.FieldAccessorTable(
         internal_static_io_olake_iceberg_rpc_IcebergPayload_Metadata_descriptor,
-        new java.lang.String[] { "DestTableName", "ThreadId", "IdentifierField", "Schema", "Payload", "Namespace", "Upsert", "PartitionFields", "BaseSnapshotId", "DeleteMode", "DeclareIdentifierFields", });
+        new java.lang.String[] { "DestTableName", "ThreadId", "IdentifierField", "Schema", "Payload", "Namespace", "Upsert", "PartitionFields", "BaseSnapshotId", "DeleteMode", "DeclareIdentifierFields", "TruncateTable", });
     internal_static_io_olake_iceberg_rpc_IcebergPayload_SchemaField_descriptor =
       internal_static_io_olake_iceberg_rpc_IcebergPayload_descriptor.getNestedTypes().get(1);
     internal_static_io_olake_iceberg_rpc_IcebergPayload_SchemaField_fieldAccessorTable = new
@@ -28880,7 +29095,7 @@ io.olake.iceberg.rpc.RecordIngest.IcebergPayload.IceRecord.FieldValue defaultVal
     internal_static_io_olake_iceberg_rpc_ArrowPayload_Metadata_fieldAccessorTable = new
       com.google.protobuf.GeneratedMessageV3.FieldAccessorTable(
         internal_static_io_olake_iceberg_rpc_ArrowPayload_Metadata_descriptor,
-        new java.lang.String[] { "DestTableName", "ThreadId", "FileMetadata", "FileUpload", "Payload", "BaseSnapshotId", "DeletionVectors", });
+        new java.lang.String[] { "DestTableName", "ThreadId", "FileMetadata", "FileUpload", "Payload", "BaseSnapshotId", "DeletionVectors", "TruncateTable", });
     internal_static_io_olake_iceberg_rpc_ArrowIngestResponse_descriptor =
       getDescriptor().getMessageTypes().get(4);
     internal_static_io_olake_iceberg_rpc_ArrowIngestResponse_fieldAccessorTable = new

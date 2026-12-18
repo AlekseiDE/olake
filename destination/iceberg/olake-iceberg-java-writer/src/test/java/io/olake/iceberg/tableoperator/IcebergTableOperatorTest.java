@@ -1,19 +1,34 @@
 package io.olake.iceberg.tableoperator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
+import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.IcebergGenerics;
+import org.apache.iceberg.data.Record;
+import org.apache.iceberg.hadoop.HadoopTables;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
+import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -86,5 +101,130 @@ class IcebergTableOperatorTest {
 
         assertEquals(0L, snapshotId);
         assertNull(table.properties().get(STATE_KEY_2PC));
+    }
+
+    private Table createUpsertTable(Path dir, int formatVersion) {
+        Schema schema = new Schema(
+                List.of(
+                        Types.NestedField.required(1, "_olake_id", Types.StringType.get()),
+                        Types.NestedField.optional(2, "_op_type", Types.StringType.get()),
+                        Types.NestedField.optional(3, "val", Types.StringType.get())),
+                Set.of(1));
+        return new HadoopTables(new Configuration()).create(
+                schema,
+                PartitionSpec.unpartitioned(),
+                Map.of(TableProperties.FORMAT_VERSION, String.valueOf(formatVersion)),
+                dir.toUri().toString());
+    }
+
+    private RecordWrapper makeRecord(Table t, String id, String opType, String val, Operation op) {
+        GenericRecord rec = GenericRecord.create(t.schema());
+        rec.setField("_olake_id", id);
+        rec.setField("_op_type", opType);
+        rec.setField("val", val);
+        return new RecordWrapper(rec, op);
+    }
+
+    private Map<String, String> readLiveRows(Table t) throws Exception {
+        t.refresh();
+        Map<String, String> rows = new HashMap<>();
+        try (CloseableIterable<Record> it = IcebergGenerics.read(t).build()) {
+            for (Record r : it) {
+                rows.put(r.getField("_olake_id").toString(),
+                        r.getField("_op_type") + ":" + r.getField("val"));
+            }
+        }
+        return rows;
+    }
+
+    @Test
+    @DisplayName("atomic truncate with no post-truncate rows empties the table and advances 2pc state")
+    void truncateOnlyClearsExistingRows(@TempDir Path tempDir) throws Exception {
+        Table upsertTable = createUpsertTable(tempDir.resolve("t_only"), 2);
+        IcebergTableOperator op = new IcebergTableOperator(true, DeleteMode.EQUALITY, "_olake_id");
+
+        op.addToTablePerSchema("t1", upsertTable, List.of(
+                makeRecord(upsertTable, "1", "c", "alpha", Operation.CREATE),
+                makeRecord(upsertTable, "2", "c", "beta", Operation.CREATE)));
+        long s1 = op.commitThread("t1", "{\"id\":\"t1\",\"state\":\"{\\\"pos\\\":10}\"}", upsertTable, null, false);
+        assertNotEquals(0L, s1);
+        assertEquals(Map.of("1", "c:alpha", "2", "c:beta"), readLiveRows(upsertTable));
+
+        long s2 = op.commitThread("t2", "{\"id\":\"t2\",\"state\":\"{\\\"pos\\\":20}\"}", upsertTable, s1, true);
+        assertNotEquals(0L, s2);
+        assertNotEquals(s1, s2);
+        assertTrue(readLiveRows(upsertTable).isEmpty(), "table must be empty after truncate");
+        upsertTable.refresh();
+        JsonNode root = MAPPER.readTree(upsertTable.properties().get(STATE_KEY_2PC));
+        assertEquals(20, MAPPER.readTree(root.get("state").asText()).get("pos").asInt());
+    }
+
+    @Test
+    @DisplayName("atomic truncate discards pre-truncate staged writes, clears old equality deletes, and commits post-truncate reload")
+    void truncateAndReloadReplacesTableAtomically(@TempDir Path tempDir) throws Exception {
+        Table upsertTable = createUpsertTable(tempDir.resolve("t_reload"), 2);
+        IcebergTableOperator op = new IcebergTableOperator(true, DeleteMode.EQUALITY, "_olake_id");
+
+        // Sync 1: initial rows
+        op.addToTablePerSchema("t1", upsertTable, List.of(
+                makeRecord(upsertTable, "1", "c", "old1", Operation.CREATE),
+                makeRecord(upsertTable, "2", "c", "old2", Operation.CREATE)));
+        long s1 = op.commitThread("t1", "{\"id\":\"t1\",\"state\":\"{\\\"pos\\\":10}\"}", upsertTable, null, false);
+
+        // Sync 2: update id=1 (produces an equality delete file for _olake_id="1")
+        op.addToTablePerSchema("t2", upsertTable, List.of(
+                makeRecord(upsertTable, "1", "u", "old1_v2", Operation.UPDATE)));
+        long s2 = op.commitThread("t2", "{\"id\":\"t2\",\"state\":\"{\\\"pos\\\":20}\"}", upsertTable, s1, false);
+        assertEquals(Map.of("1", "u:old1_v2", "2", "c:old2"), readLiveRows(upsertTable));
+
+        // Sync 3: pre-truncate row (id=99) -> resetForTruncate() -> post-truncate reload reusing id=1 + updating id=1
+        op.addToTablePerSchema("t3", upsertTable, List.of(
+                makeRecord(upsertTable, "99", "c", "discarded", Operation.CREATE)));
+        op.resetForTruncate();
+        op.addToTablePerSchema("t3", upsertTable, List.of(
+                makeRecord(upsertTable, "1", "c", "new1", Operation.CREATE),
+                makeRecord(upsertTable, "3", "c", "new3", Operation.CREATE),
+                makeRecord(upsertTable, "1", "u", "new1_v2", Operation.UPDATE)));
+        long s3 = op.commitThread("t3", "{\"id\":\"t3\",\"state\":\"{\\\"pos\\\":30}\"}", upsertTable, s2, true);
+        assertNotEquals(0L, s3);
+
+        // Must contain ONLY post-truncate rows; old rows, discarded id=99, and pre-truncate equality delete on id=1 must not affect result
+        assertEquals(Map.of("1", "u:new1_v2", "3", "c:new3"), readLiveRows(upsertTable));
+    }
+
+    @Test
+    @DisplayName("atomic truncate on empty table without new files succeeds and commits 2pc state")
+    void truncateOnEmptyTableSucceeds(@TempDir Path tempDir) throws Exception {
+        Table upsertTable = createUpsertTable(tempDir.resolve("t_empty"), 2);
+        IcebergTableOperator op = new IcebergTableOperator(true, DeleteMode.EQUALITY, "_olake_id");
+
+        long snap = op.commitThread("t1", "{\"id\":\"t1\",\"state\":\"{\\\"pos\\\":5}\"}", upsertTable, null, true);
+        assertEquals(0L, snap);
+        assertTrue(readLiveRows(upsertTable).isEmpty());
+        upsertTable.refresh();
+        JsonNode root = MAPPER.readTree(upsertTable.properties().get(STATE_KEY_2PC));
+        assertEquals(5, MAPPER.readTree(root.get("state").asText()).get("pos").asInt());
+    }
+
+    @Test
+    @DisplayName("atomic truncate works in positional-delete mode and returns the new snapshot id for index checkpointing")
+    void truncateWorksWithPositionalDeleteMode(@TempDir Path tempDir) throws Exception {
+        Table posTable = createUpsertTable(tempDir.resolve("t_pos"), 2);
+        IcebergTableOperator op = new IcebergTableOperator(true, DeleteMode.POSITION, "_olake_id");
+
+        op.addToTablePerSchema("t1", posTable, List.of(
+                makeRecord(posTable, "1", "c", "before", Operation.CREATE)));
+        long s1 = op.commitThread("t1", "{\"id\":\"t1\",\"state\":\"{\\\"pos\\\":1}\"}", posTable, null, false);
+        assertNotEquals(0L, s1);
+
+        // Truncate + reload + update same key within same sync (in-batch positional delete referencing new file)
+        op.resetForTruncate();
+        op.addToTablePerSchema("t2", posTable, List.of(
+                makeRecord(posTable, "1", "c", "after_v1", Operation.CREATE),
+                makeRecord(posTable, "1", "u", "after_v2", Operation.UPDATE),
+                makeRecord(posTable, "2", "c", "second", Operation.CREATE)));
+        long s2 = op.commitThread("t2", "{\"id\":\"t2\",\"state\":\"{\\\"pos\\\":2}\"}", posTable, s1, true);
+        assertNotEquals(0L, s2, "truncate commit must return new snapshot id so caller can checkpoint rebuilt index");
+        assertEquals(Map.of("1", "u:after_v2", "2", "c:second"), readLiveRows(posTable));
     }
 }

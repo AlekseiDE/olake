@@ -23,6 +23,7 @@ import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.DeleteFiles;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
@@ -37,6 +38,7 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.UpdateSchema;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.UpdateProperties;
 import org.apache.iceberg.io.BaseTaskWriter;
 import org.apache.iceberg.io.CloseableIterable;
@@ -150,6 +152,30 @@ public class IcebergTableOperator {
   }
 
   /**
+   * Aborts and discards any uncommitted writer state and staged files in this operator.
+   * Called when a CDC TRUNCATE TABLE arrives mid-sync for an upsert-mode table so pre-truncate
+   * records from the same sync run are dropped before post-truncate records are written.
+   */
+  public void resetForTruncate() {
+    if (writer != null) {
+      try {
+        writer.abort();
+      } catch (IOException e) {
+        LOGGER.warn("Failed to abort writer during truncate reset", e);
+      }
+      try {
+        writer.close();
+      } catch (IOException e) {
+        LOGGER.warn("Failed to close writer during truncate reset", e);
+      }
+      writer = null;
+    }
+    filesToCommit.clear();
+    rewrittenDeleteFiles.clear();
+    LOGGER.info("Reset IcebergTableOperator staged state for TRUNCATE");
+  }
+
+  /**
    * Commits data files for a specific thread
    *
    * @param threadId The thread ID to commit
@@ -160,6 +186,14 @@ public class IcebergTableOperator {
    * @throws RuntimeException if commit fails
    */
   public long commitThread(String threadId, String payload, Table table, Long baseSnapshotId) {
+    return commitThread(threadId, payload, table, baseSnapshotId, false);
+  }
+
+  /**
+   * Commits data files for a specific thread, optionally atomically clearing all pre-existing
+   * table rows first inside the same Iceberg transaction (CDC TRUNCATE TABLE).
+   */
+  public long commitThread(String threadId, String payload, Table table, Long baseSnapshotId, boolean truncateTable) {
     if (table == null) {
       LOGGER.warn("No table found for thread: {}", threadId);
       return 0;
@@ -189,7 +223,7 @@ public class IcebergTableOperator {
     // CDC positions (LSN, resume token, offsets) move without records, so a thread with no files
     // still commits its state; only a backfill thread, which carries no payload, has nothing to commit
     boolean hasFiles = totalDataFiles > 0 || totalDeleteFiles > 0;
-    if (!hasFiles) {
+    if (!hasFiles && !truncateTable) {
       filesToCommit.clear();
       rewrittenDeleteFiles.clear();
       if (payload == null || payload.isEmpty()) {
@@ -200,6 +234,17 @@ public class IcebergTableOperator {
 
     // Refresh once before committing
     table.refresh();
+    Long preCommitSnapshotId = table.currentSnapshot() != null ? table.currentSnapshot().snapshotId() : null;
+    boolean shouldDeleteExisting = truncateTable && preCommitSnapshotId != null;
+
+    if (!hasFiles && !shouldDeleteExisting) {
+      filesToCommit.clear();
+      rewrittenDeleteFiles.clear();
+      if (payload == null || payload.isEmpty()) {
+        LOGGER.info("No files to commit and table already empty on truncate for thread: {}", threadId);
+        return 0L;
+      }
+    }
 
     try {
       Transaction transaction = table.newTransaction();
@@ -213,100 +258,114 @@ public class IcebergTableOperator {
 
       // a property update creates no snapshot for the indexer to checkpoint; an unchanged state
       // leaves the transaction empty, so committing it writes nothing
-      if (!hasFiles) {
+      if (!hasFiles && !shouldDeleteExisting) {
         transaction.commitTransaction();
         LOGGER.info("No files to commit for thread: {}, committed {} state only", threadId, STATE_KEY_2PC);
         return 0L;
       }
 
-      // 2. Stage Data Commit
-      if (!hasAnyDeletes) {
-        AppendFiles appendFiles = transaction.newAppend();
-        
-        for (Pair<ArrayList<DeleteFile>, ArrayList<DataFile>> unit : filesToCommit) {
-          ArrayList<DataFile> dataFiles = unit.second();
-          if (dataFiles == null || dataFiles.isEmpty()) {
-            continue;
-          }
-          for (DataFile df : dataFiles) {
-            appendFiles.appendFile(df);
-          }
-        }
-        
-        appendFiles.commit();
-      } else {
-        // RowDelta path (has delete files)
-        RowDelta rowDelta = transaction.newRowDelta();
-        
-        if (baseSnapshotId != null) {
-          rowDelta.validateFromSnapshot(baseSnapshotId);
-          rowDelta.validateDeletedFiles();
-          // Guards the PreviousDeleteLoader staleness window (deletion-vector mode
-          // only reads existing deletes once, at session start): if a concurrent
-          // writer added a delete to a data file we also reference since baseSnapshotId,
-          // our merged vector would silently drop their deletion. Fail the commit
-          // instead of publishing a vector that undoes someone else's delete.
-          rowDelta.validateNoConflictingDeleteFiles();
+      // 2. Stage Atomic Truncate (if CDC TRUNCATE TABLE occurred during this sync)
+      if (shouldDeleteExisting) {
+        LOGGER.info("Staging atomic TRUNCATE (delete all existing rows) for table {} thread {}",
+            table.name(), threadId);
+        DeleteFiles deleteAll = transaction.newDelete();
+        deleteAll.deleteFromRowFilter(Expressions.alwaysTrue());
+        deleteAll.commit();
+      }
 
-          Set<CharSequence> referencedDataFiles = new HashSet<>();
+      // 3. Stage Data Commit (if there are files to commit after optional truncate)
+      if (hasFiles) {
+        if (!hasAnyDeletes) {
+          AppendFiles appendFiles = transaction.newAppend();
+
           for (Pair<ArrayList<DeleteFile>, ArrayList<DataFile>> unit : filesToCommit) {
-            ArrayList<DeleteFile> deleteFiles = unit.first();
-            if (deleteFiles != null) {
-              for (DeleteFile deleteFile : deleteFiles) {
-                // POSITION_DELETES covers deletion vectors too
-                if (deleteFile.content() != FileContent.POSITION_DELETES) {
-                  continue;
-                }
-                // A deletion vector (and any positional delete file scoped to a single
-                // data file) carries the file it references directly - no need to open
-                // it, and a vector cannot be opened as Parquet if we tried.
-                String single = deleteFile.referencedDataFile();
-                if (single != null) {
-                  referencedDataFiles.add(single);
-                  continue;
-                }
-                // PARTITION-granularity Parquet positional delete files can span every
-                // data file in a partition, so referencedDataFile() is null; read the
-                // file to enumerate all of them.
-                try (CloseableIterable<Object> rows = TableIndexScanner.openParquet(table, deleteFile.location(), DeleteSchemaUtil.pathPosSchema())) {
-                  for (Object row : rows) {
-                    Object filePath = TableIndexScanner.getFieldValue(row, "file_path");
-                    if (filePath != null) {
-                      referencedDataFiles.add(filePath.toString());
-                    }
-                  }
-                } catch (Exception e) {
-                  LOGGER.warn("Failed to read referenced data files from positional delete file {}", deleteFile.location(), e);
-                }
-              }
+            ArrayList<DataFile> dataFiles = unit.second();
+            if (dataFiles == null || dataFiles.isEmpty()) {
+              continue;
+            }
+            for (DataFile df : dataFiles) {
+              appendFiles.appendFile(df);
             }
           }
 
-          LOGGER.info("Referenced data files: {}", referencedDataFiles);
-          if (!referencedDataFiles.isEmpty()) {
-            rowDelta.validateDataFilesExist(referencedDataFiles);
+          appendFiles.commit();
+        } else {
+          // RowDelta path (has delete files)
+          RowDelta rowDelta = transaction.newRowDelta();
+
+          // Skip pre-truncate snapshot/data-file validation when truncateTable is true:
+          // newDelete() already cleared pre-existing files, and any positional deletes in
+          // filesToCommit only reference post-truncate data files added in this same commit.
+          if (baseSnapshotId != null && !truncateTable) {
+            rowDelta.validateFromSnapshot(baseSnapshotId);
+            rowDelta.validateDeletedFiles();
+            // Guards the PreviousDeleteLoader staleness window (deletion-vector mode
+            // only reads existing deletes once, at session start): if a concurrent
+            // writer added a delete to a data file we also reference since baseSnapshotId,
+            // our merged vector would silently drop their deletion. Fail the commit
+            // instead of publishing a vector that undoes someone else's delete.
+            rowDelta.validateNoConflictingDeleteFiles();
+
+            Set<CharSequence> referencedDataFiles = new HashSet<>();
+            for (Pair<ArrayList<DeleteFile>, ArrayList<DataFile>> unit : filesToCommit) {
+              ArrayList<DeleteFile> deleteFiles = unit.first();
+              if (deleteFiles != null) {
+                for (DeleteFile deleteFile : deleteFiles) {
+                  // POSITION_DELETES covers deletion vectors too
+                  if (deleteFile.content() != FileContent.POSITION_DELETES) {
+                    continue;
+                  }
+                  // A deletion vector (and any positional delete file scoped to a single
+                  // data file) carries the file it references directly - no need to open
+                  // it, and a vector cannot be opened as Parquet if we tried.
+                  String single = deleteFile.referencedDataFile();
+                  if (single != null) {
+                    referencedDataFiles.add(single);
+                    continue;
+                  }
+                  // PARTITION-granularity Parquet positional delete files can span every
+                  // data file in a partition, so referencedDataFile() is null; read the
+                  // file to enumerate all of them.
+                  try (CloseableIterable<Object> rows = TableIndexScanner.openParquet(table, deleteFile.location(), DeleteSchemaUtil.pathPosSchema())) {
+                    for (Object row : rows) {
+                      Object filePath = TableIndexScanner.getFieldValue(row, "file_path");
+                      if (filePath != null) {
+                        referencedDataFiles.add(filePath.toString());
+                      }
+                    }
+                  } catch (Exception e) {
+                    LOGGER.warn("Failed to read referenced data files from positional delete file {}", deleteFile.location(), e);
+                  }
+                }
+              }
+            }
+
+            LOGGER.info("Referenced data files: {}", referencedDataFiles);
+            if (!referencedDataFiles.isEmpty()) {
+              rowDelta.validateDataFilesExist(referencedDataFiles);
+            }
           }
+
+          for (Pair<ArrayList<DeleteFile>, ArrayList<DataFile>> unit : filesToCommit) {
+            ArrayList<DeleteFile> deleteFiles = unit.first();
+            ArrayList<DataFile> dataFiles = unit.second();
+
+            if (dataFiles != null && !dataFiles.isEmpty()) {
+              dataFiles.forEach(rowDelta::addRows);
+            }
+
+            if (deleteFiles != null && !deleteFiles.isEmpty()) {
+              deleteFiles.forEach(rowDelta::addDeletes);
+            }
+          }
+
+          // Deletion-vector replace semantics: a superseded vector must leave the table
+          // in the SAME commit the new one arrives in, or the table ends up with two
+          // vectors for one data file. Always empty outside DELETION_VECTOR mode.
+          rewrittenDeleteFiles.forEach(rowDelta::removeDeletes);
+
+          rowDelta.commit();
         }
-
-        for (Pair<ArrayList<DeleteFile>, ArrayList<DataFile>> unit : filesToCommit) {
-          ArrayList<DeleteFile> deleteFiles = unit.first();
-          ArrayList<DataFile> dataFiles = unit.second();
-
-          if (dataFiles != null && !dataFiles.isEmpty()) {
-            dataFiles.forEach(rowDelta::addRows);
-          }
-
-          if (deleteFiles != null && !deleteFiles.isEmpty()) {
-            deleteFiles.forEach(rowDelta::addDeletes);
-          }
-        }
-
-        // Deletion-vector replace semantics: a superseded vector must leave the table
-        // in the SAME commit the new one arrives in, or the table ends up with two
-        // vectors for one data file. Always empty outside DELETION_VECTOR mode.
-        rewrittenDeleteFiles.forEach(rowDelta::removeDeletes);
-
-        rowDelta.commit();
       }
 
       transaction.commitTransaction();
@@ -318,18 +377,20 @@ public class IcebergTableOperator {
             "transaction for thread " + threadId + " staged no snapshot before catalog commit");
       }
 
-      LOGGER.info("Successfully committed {} data files and {} delete files for thread: {} snapshot: {}",
-          totalDataFiles, totalDeleteFiles, threadId,  staged.snapshotId());
+      LOGGER.info("Successfully committed {} data files and {} delete files (truncate={}) for thread: {} snapshot: {}",
+          totalDataFiles, totalDeleteFiles, truncateTable, threadId, staged.snapshotId());
   
       filesToCommit.clear();
       rewrittenDeleteFiles.clear();
       LOGGER.info("Staged snapshot id: {}, base snapshot id: {}, parent snapshot id: {}", staged.snapshotId(), baseSnapshotId, staged.parentId());
-      // check commit parent snapshot if it is not equal to base, then return 0 so that indexer will not save latest snapshot
-      if  (staged.parentId() != null && !Objects.equals(baseSnapshotId, staged.parentId())) {
+      // When truncateTable is true, this commit atomically replaces the entire table contents
+      // (and may contain two chained snapshots: delete + append/rowDelta), so the caller's
+      // truncated index strictly matches staged.snapshotId().
+      if (!truncateTable && staged.parentId() != null && !Objects.equals(baseSnapshotId, staged.parentId())) {
         return 0L;
       }
 
-      return  staged.snapshotId();
+      return staged.snapshotId();
     } catch (Exception e) {
       String msg = String.format("Failed to commit for thread %s: %s", threadId, e.getMessage());
       LOGGER.error(msg, e);

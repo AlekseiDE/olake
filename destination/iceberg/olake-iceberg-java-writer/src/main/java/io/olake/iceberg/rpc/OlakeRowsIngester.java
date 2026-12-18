@@ -151,12 +151,19 @@ public class OlakeRowsIngester extends RecordIngestServiceGrpc.RecordIngestServi
                 case COMMIT:
                     Long baseSnapshotId = metadata.hasBaseSnapshotId() ? metadata.getBaseSnapshotId() : null;
                     long snapshotId = session.op.commitThread(threadId, metadata.getPayload(), session.icebergTable,
-                            baseSnapshotId);
+                            baseSnapshotId, metadata.getTruncateTable());
                     RecordIngest.RecordIngestResponse.Builder builder = RecordIngest.RecordIngestResponse.newBuilder()
                         .setResult(requestId + " Successfully committed data for thread " + threadId)
                         .setSnapshotId(snapshotId);
                     sendResponse(responseObserver, builder.build());
                     LOGGER.debug("{} Successfully committed data for thread: {}", requestId, threadId);
+                    break;
+
+                case RESET_WRITER:
+                    session.op.resetForTruncate();
+                    session.dvWriter = null;
+                    sendResponseString(responseObserver, requestId + " Reset writer for thread " + threadId);
+                    LOGGER.info("{} Reset writer state for thread {} (TRUNCATE)", requestId, threadId);
                     break;
 
                 case EVOLVE_SCHEMA:

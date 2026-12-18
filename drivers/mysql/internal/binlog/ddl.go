@@ -8,6 +8,7 @@ import (
 
 	"github.com/datazip-inc/olake/utils/logger"
 	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
 	tidbmysql "github.com/pingcap/tidb/pkg/parser/mysql"
@@ -28,10 +29,15 @@ const (
 var (
 	// ddlRe matches DDL that can change a table's column layout, as a cheap filter before
 	// applyDDL parses a statement. BEGIN, COMMIT, ROLLBACK and SAVEPOINT arrive as QueryEvents
-	// too and are skipped, as is TRUNCATE, which removes rows, not columns. Leading comments are
+	// too and are skipped, as is TRUNCATE for schema cache updates (TRUNCATE removes rows, not
+	// columns, and is handled separately as a CDC event via truncateRe). Leading comments are
 	// skipped so annotated migrations match. CREATE stays in the list for a table recreated
 	// under an existing name.
 	ddlRe = regexp.MustCompile(`(?is)` + leadingComments + `(alter|rename|drop|create)\s`)
+
+	// truncateRe matches TRUNCATE [TABLE] statements arriving as binlog QueryEvents so
+	// FilterQueryEvent can emit a CDC truncate change without parsing every non-TRUNCATE query.
+	truncateRe = regexp.MustCompile(`(?is)` + leadingComments + `truncate\s`)
 
 	// setStatementRe matches MariaDB's SET STATEMENT ... FOR prefix, which wraps the statement
 	// that actually runs.
@@ -118,6 +124,35 @@ func (v *tableNameCollector) Leave(n ast.Node) (ast.Node, bool) {
 
 func isDDL(query string) bool {
 	return ddlRe.MatchString(query)
+}
+
+// unwrapQuery strips MariaDB SET STATEMENT prefixes and versioned comment wrappers so
+// parseTruncateTables sees the underlying statement MySQL ran.
+func unwrapQuery(query string) string {
+	query = setStatementRe.ReplaceAllLiteralString(query, "")
+	query = versionedCommentRe.ReplaceAllString(query, "${1}")
+	return query
+}
+
+// parseTruncateTables returns the target tables of any TRUNCATE [TABLE] statements inside a
+// binlog QueryEvent, or nil when the query is not a TRUNCATE.
+func parseTruncateTables(query string) []*ast.TableName {
+	unwrapped := unwrapQuery(query)
+	if !truncateRe.MatchString(unwrapped) {
+		return nil
+	}
+	stmts, _, err := parser.New().ParseSQL(unwrapped)
+	if err != nil || len(stmts) == 0 {
+		logger.Warnf("failed to parse TRUNCATE query from binlog: %v: %s", err, shortQuery(unwrapped))
+		return nil
+	}
+	var tables []*ast.TableName
+	for _, stmt := range stmts {
+		if trunc, ok := stmt.(*ast.TruncateTableStmt); ok && trunc.Table != nil {
+			tables = append(tables, trunc.Table)
+		}
+	}
+	return tables
 }
 
 // tableOfUnparsedDDL returns the table an unparseable ALTER TABLE or CREATE TABLE names, if it is one.

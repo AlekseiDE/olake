@@ -26,8 +26,9 @@ type streamIndexChange struct {
 
 // StreamIndexThread buffers the index changes of a single writer thread until the destination commit happens
 type StreamIndexThread struct {
-	index   StreamIndex
-	changes map[string]streamIndexChange
+	index     StreamIndex
+	changes   map[string]streamIndexChange
+	truncated bool
 }
 
 // NewStreamIndexThread returns an empty batch that resolves misses against index.
@@ -37,6 +38,18 @@ func NewStreamIndexThread(index StreamIndex) *StreamIndexThread {
 	}
 
 	return &StreamIndexThread{index: index, changes: make(map[string]streamIndexChange)}
+}
+
+// ResetForTruncate drops buffered pre-truncate row locations and stops falling back to the
+// persistent index for the remainder of this thread, since all committed rows will be wiped at commit.
+func (b *StreamIndexThread) ResetForTruncate() {
+	b.changes = make(map[string]streamIndexChange)
+	b.truncated = true
+}
+
+// Truncated reports whether ResetForTruncate was called on this batch.
+func (b *StreamIndexThread) Truncated() bool {
+	return b.truncated
 }
 
 // Put records key as living at loc once this batch is applied.
@@ -51,7 +64,7 @@ func (b *StreamIndexThread) Lookup(key string) (RowLocation, bool, error) {
 	if change, pending := b.changes[key]; pending {
 		return change.loc, true, nil
 	}
-	if b.index == nil {
+	if b.truncated || b.index == nil {
 		return RowLocation{}, false, nil
 	}
 	return b.index.Lookup(key)

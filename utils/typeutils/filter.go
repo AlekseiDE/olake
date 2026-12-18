@@ -31,11 +31,12 @@ func FilterRecords(ctx context.Context, records []types.RawRecord, filter types.
 		return records, nil
 	}
 
-	// Deletes kept through the filter pass straight through; only the other records are filtered.
+	// Truncate markers (op "t") carry no row columns, and deletes kept through the filter
+	// pass straight through; only the other records are filtered.
 	keep := make([]bool, len(records))
 	toFilter := make([]int, 0, len(records))
 	for i, record := range records {
-		if op, _ := record.OlakeColumns[constants.OpType].(string); keepDeletesThroughFilter && op == "d" {
+		if op, _ := record.OlakeColumns[constants.OpType].(string); op == "t" || (keepDeletesThroughFilter && op == "d") {
 			keep[i] = true
 		} else {
 			toFilter = append(toFilter, i)

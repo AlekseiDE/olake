@@ -10,6 +10,7 @@ import (
 	"github.com/datazip-inc/olake/drivers/abstract"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils"
+	"github.com/datazip-inc/olake/utils/logger"
 	"github.com/datazip-inc/olake/utils/typeutils"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
@@ -33,6 +34,7 @@ type TableMapEvent struct {
 // ChangeFilter filters binlog events based on the specified streams.
 type ChangeFilter struct {
 	streams       map[string]types.StreamInterface // Keyed by "schema.table"
+	streamsFolded map[string]types.StreamInterface // Keyed by schema.tableKey for foldCase servers
 	converter     func(value interface{}, columnType string) (interface{}, error)
 	lastGTIDEvent time.Time
 	schema        *schemaCache // information_schema fallback for omitted binlog metadata
@@ -42,15 +44,67 @@ type ChangeFilter struct {
 // information_schema fallback for servers that omit binlog row metadata.
 func NewChangeFilter(schemaClient *sqlx.DB, state Binlog, foldCase bool, typeConverter func(value interface{}, columnType string) (interface{}, error), streams ...types.StreamInterface) ChangeFilter {
 	filter := ChangeFilter{
-		streams:   make(map[string]types.StreamInterface),
-		converter: typeConverter,
-		schema:    newSchemaCache(schemaClient, state, foldCase),
+		streams:       make(map[string]types.StreamInterface),
+		streamsFolded: make(map[string]types.StreamInterface),
+		converter:     typeConverter,
+		schema:        newSchemaCache(schemaClient, state, foldCase),
 	}
 	for _, stream := range streams {
-		filter.streams[fmt.Sprintf("%s.%s", stream.Namespace(), stream.Name())] = stream
-		filter.schema.streamed[filter.schema.tableKey(stream.Namespace(), stream.Name())] = true
+		key := fmt.Sprintf("%s.%s", stream.Namespace(), stream.Name())
+		filter.streams[key] = stream
+		folded := filter.schema.tableKey(stream.Namespace(), stream.Name())
+		filter.streamsFolded[folded] = stream
+		filter.schema.streamed[folded] = true
 	}
 	return filter
+}
+
+func (f ChangeFilter) lookupStream(schemaName, tableName string) (types.StreamInterface, bool) {
+	if stream, exists := f.streams[schemaName+"."+tableName]; exists {
+		return stream, true
+	}
+	if f.schema != nil && f.schema.foldCase {
+		if stream, exists := f.streamsFolded[f.schema.tableKey(schemaName, tableName)]; exists {
+			return stream, true
+		}
+	}
+	return nil, false
+}
+
+// FilterQueryEvent inspects a binlog QueryEvent for TRUNCATE TABLE statements targeting
+// synced streams and emits a "truncate" CDC change for each match.
+func (f ChangeFilter) FilterQueryEvent(ctx context.Context, e *replication.QueryEvent, ev *replication.BinlogEvent, pos mysql.Position, callback abstract.CDCMsgFn) (bool, error) {
+	targets := parseTruncateTables(string(e.Query))
+	if len(targets) == 0 {
+		return false, nil
+	}
+
+	defaultSchema := string(e.Schema)
+	timestamp := utils.Ternary(!f.lastGTIDEvent.IsZero(), f.lastGTIDEvent, time.Unix(int64(ev.Header.Timestamp), 0)).(time.Time)
+
+	matched := false
+	for _, target := range targets {
+		schemaName, known := tableSchema(defaultSchema, target)
+		if !known {
+			continue
+		}
+		tableName := target.Name.O
+		stream, exists := f.lookupStream(schemaName, tableName)
+		if !exists {
+			continue
+		}
+		matched = true
+		logger.Infof("MySQL CDC captured TRUNCATE TABLE %s.%s at %s:%d", schemaName, tableName, pos.Name, pos.Pos)
+		change := abstract.NewCDCChange(stream, timestamp, "truncate", map[string]any{},
+			map[string]any{
+				CDCBinlogFileName: pos.Name,
+				CDCBinlogFilePos:  pos.Pos,
+			}, 0, nil)
+		if err := callback(ctx, change); err != nil {
+			return true, err
+		}
+	}
+	return matched, nil
 }
 
 // FilterRowsEvent processes RowsEvent and calls the callback for matching streams.

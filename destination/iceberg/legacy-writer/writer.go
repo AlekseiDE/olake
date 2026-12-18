@@ -22,6 +22,7 @@ type LegacyWriter struct {
 	server      internal.ServerClient
 	indexThread *types.StreamIndexThread
 	upsertMode  bool
+	truncated   bool
 }
 
 func New(options *destination.Options, schema map[string]string, stream types.StreamInterface, server internal.ServerClient, upsertMode bool, indexThread *types.StreamIndexThread) *LegacyWriter {
@@ -36,6 +37,24 @@ func New(options *destination.Options, schema map[string]string, stream types.St
 }
 
 func (w *LegacyWriter) Write(ctx context.Context, records []types.RawRecord) error {
+	if w.upsertMode {
+		lastTruncIdx := -1
+		for idx, rec := range records {
+			if op, _ := rec.OlakeColumns[constants.OpType].(string); op == "t" {
+				lastTruncIdx = idx
+			}
+		}
+		if lastTruncIdx >= 0 {
+			if err := w.resetForTruncate(ctx); err != nil {
+				return fmt.Errorf("failed to reset legacy writer for truncate: %w", err)
+			}
+			records = records[lastTruncIdx+1:]
+			if len(records) == 0 {
+				return nil
+			}
+		}
+	}
+
 	protoSchema := make([]*proto.IcebergPayload_SchemaField, 0, len(w.schema))
 	for field, dType := range w.schema {
 		protoSchema = append(protoSchema, &proto.IcebergPayload_SchemaField{
@@ -176,6 +195,26 @@ func (w *LegacyWriter) EvolveSchema(_ context.Context, newSchema map[string]stri
 	return nil
 }
 
+func (w *LegacyWriter) resetForTruncate(ctx context.Context) error {
+	reqCtx, cancel := context.WithTimeout(ctx, constants.GRPCRequestTimeout)
+	defer cancel()
+
+	req := &proto.IcebergPayload{
+		Type: proto.IcebergPayload_RESET_WRITER,
+		Metadata: &proto.IcebergPayload_Metadata{
+			ThreadId: w.options.ThreadID,
+		},
+	}
+	if _, err := w.server.SendClientRequest(reqCtx, req); err != nil {
+		return fmt.Errorf("failed to reset server writer for truncate: %w", err)
+	}
+	if w.indexThread != nil {
+		w.indexThread.ResetForTruncate()
+	}
+	w.truncated = true
+	return nil
+}
+
 func (w *LegacyWriter) Close(ctx context.Context, finalMetadataState any) error {
 	// Commit payload from CDC/driver only: e.g. {"captured_cdc_pos":"0/123ABC"}
 	var payloadStr string
@@ -187,8 +226,9 @@ func (w *LegacyWriter) Close(ctx context.Context, finalMetadataState any) error 
 	request := &proto.IcebergPayload{
 		Type: proto.IcebergPayload_COMMIT,
 		Metadata: &proto.IcebergPayload_Metadata{
-			ThreadId: w.options.ThreadID,
-			Payload:  payloadStr,
+			ThreadId:      w.options.ThreadID,
+			Payload:       payloadStr,
+			TruncateTable: w.truncated,
 		},
 	}
 
@@ -215,11 +255,22 @@ func (w *LegacyWriter) Close(ctx context.Context, finalMetadataState any) error 
 
 	// ingestResponse.SnapshotId is 0 if there are external snapshots present or there is no records to commit
 	// in that case we will not apply stream index, next sync run will create indexes
-	if w.indexThread != nil && ingestResponse.SnapshotId != 0 {
+	if w.indexThread != nil {
 		batch := w.indexThread
 		w.indexThread = nil
-		if err := w.options.TableIndex.Commit(batch, &ingestResponse.SnapshotId); err != nil {
-			return fmt.Errorf("failed to apply stream index: %s", err)
+		if ingestResponse.SnapshotId != 0 {
+			if batch.Truncated() {
+				if err := w.options.TableIndex.Truncate(); err != nil {
+					return fmt.Errorf("failed to truncate stream index: %s", err)
+				}
+			}
+			if err := w.options.TableIndex.Commit(batch, &ingestResponse.SnapshotId); err != nil {
+				return fmt.Errorf("failed to apply stream index: %s", err)
+			}
+		} else if batch.Truncated() {
+			if err := w.options.TableIndex.Truncate(); err != nil {
+				return fmt.Errorf("failed to truncate stream index: %s", err)
+			}
 		}
 	}
 

@@ -284,6 +284,13 @@ func (c *Connection) StreamMessages(ctx context.Context, client *sqlx.DB, latest
 			// and transactions outside a fixed recovery target.
 			if withinTarget {
 				c.changeFilter.schema.applyDDL(string(e.Query), string(e.Schema), c.CurrentPos, transaction.gtid)
+				matched, err := c.changeFilter.FilterQueryEvent(ctx, e, ev, c.CurrentPos, callback)
+				if err != nil {
+					return err
+				}
+				if matched {
+					messageReceived = true
+				}
 			}
 		}
 		if completed != nil && withinTarget {

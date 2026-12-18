@@ -1795,3 +1795,25 @@ func TestFilterRecords(t *testing.T) {
 		})
 	}
 }
+
+func TestFilterRecords_TruncatePassesThroughFilter(t *testing.T) {
+	ctx := context.Background()
+	records := []types.RawRecord{
+		makeRecord(map[string]any{"id": int64(1)}),
+		types.CreateRawRecord(map[string]any{}, map[string]any{constants.OpType: "t", constants.OlakeID: "truncate:abc"}, nil),
+		makeRecord(map[string]any{"id": int64(2)}),
+	}
+	filter := types.FilterConfig{
+		LogicalOperator: "AND",
+		Conditions: []types.FilterCondition{
+			{Column: "id", Operator: "=", Value: 2},
+		},
+	}
+	schema := makeIcebergSchema(map[string]string{"id": "long"})
+
+	result, err := FilterRecords(ctx, records, filter, false, schema, utils.Reformat, false)
+	require.NoError(t, err)
+	require.Len(t, result, 2)
+	assert.Equal(t, "t", result[0].OlakeColumns[constants.OpType])
+	assert.Equal(t, int64(2), result[1].Data["id"])
+}
